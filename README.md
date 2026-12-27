@@ -133,3 +133,7 @@ The 53 tests check random graphs, not only examples: derivatives against numeric
 - The interpreter for the CPU is simple and slow. It is there to check the GPU.
 - Only Metal. There is no backend for NVIDIA or for TPUs.
 - At equal arguments, `maximum` gives the whole derivative to the second one. JAX gives half to each.
+
+## License
+
+[MIT](LICENSE)
