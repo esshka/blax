@@ -14,10 +14,10 @@ test "tanh(x * w + b) becomes one kernel" {
         #pragma METAL fp math_mode(safe)
 
         kernel void k0(device float* out [[buffer(0)]], device const float* b0 [[buffer(1)]], device const float* b1 [[buffer(2)]], uint i [[thread_position_in_grid]]) {
-            uint a0 = (i) / 3 % 2;
-            uint a1 = (i) / 1 % 3;
+            uint a0 = (i) / 3;
+            uint a1 = (i) % 3;
             float v2 = b0[i];
-            float v3 = b1[a1 * 1];
+            float v3 = b1[a1];
             float v4 = v2 * v3;
             float v5 = as_type<float>(1065353216u) /* 1.0 */;
             float v6 = v4 + v5;

@@ -72,3 +72,21 @@ test "conv and windows refuse shapes that do not fit" {
     assert (try trace { mut g => [g.conv(g.input([4, 4]), g.input([3, 3, 1, 1]), 1, 0)] }) is .Err
     assert (try trace { mut g => [g.conv(g.input([1, 8, 8, 2]), g.input([3, 3, 1, 4]), 1, 0)] }) is .Err
 }
+
+priv fn conv_grad_agrees(mut t: std.Tape) -> bool fails { Error } {
+    let tall = t.uint_span(1, 3)
+    let wide = t.uint_span(1, 3)
+    let pad = t.pick(std.num.min(tall, wide))
+    let step = t.uint_span(1, 2)
+    let f = trace { mut g =>
+        let y = g.conv(g.input([2, 4, 5, 2]), g.input([tall, wide, 2, 3]), step, pad)
+        [g.sum(g.mul(y, g.tanh(y)))]
+    }?
+    let inputs: Vec<Tensor> = [random_tensor(mut t, [2, 4, 5, 2]), random_tensor(mut t, [tall, wide, 2, 3])]
+    let exact = f.grad()?.eval(inputs.clone())?
+    close(exact[0], numeric_grad(f, inputs, 0)?, 0.0001) && close(exact[1], numeric_grad(f, inputs, 1)?, 0.0001)
+}
+
+test "the derivative of a convolution agrees with the numeric one" {
+    verify.property(seed: 9, trials: 40) { mut t => conv_grad_agrees(mut t) ?? false }
+}

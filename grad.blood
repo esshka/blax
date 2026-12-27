@@ -55,7 +55,8 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
         },
         .Sqrt => [b.div(ct, b.mul(b.scalar(2.0), out))],
         .Maximum => {
-            let is_first = b.less(node.args[1], node.args[0])
+            // `out` is larger than y exactly where x is. So the kernels need not keep x, for example the input of `relu`.
+            let is_first = b.less(node.args[1], out)
             let zero = b.scalar(0.0)
             [b.select(is_first, ct, zero), b.select(is_first, zero, ct)]
         },
@@ -70,6 +71,17 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
             let yt = flip(mut b, node.args[1])
             [b.matmul(ct, yt), b.matmul(xt, ct)]
         },
+        .Conv { pad_rows, pad_cols } => {
+            let kernel = b.shape(node.args[1])
+            // For the images: a convolution with the filters in the opposite order.
+            let opposite = b.transpose(b.reverse(b.reverse(node.args[1], 0), 1), [0, 1, 3, 2])
+            let dx = emit(mut b, .Conv { pad_rows: kernel[0] - 1 - pad_rows, pad_cols: kernel[1] - 1 - pad_cols }, [ct, opposite])
+            let rows = conv_rows(mut b, node.args[0], kernel, 1, pad_rows, pad_cols).matrix
+            let flat = b.reshape(ct, [count(node.shape) / kernel[3], kernel[3]])
+            let dw = b.matmul(flip(mut b, rows), flat)
+            [dx, b.reshape(dw, kernel)]
+        },
+        .Reverse { axis } => [b.reverse(ct, axis)],
         .Windows { axis, window } => {
             let length = b.shape(node.args[0])[axis]
             [emit(mut b, .Overlap { axis, window, length }, [ct])]

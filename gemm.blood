@@ -13,9 +13,13 @@ priv struct Tile { down: u64, across: u64, unroll: u64 }
 /// The limits come from measurements on an M1 Max.
 priv fn tile_for(p: Product) -> Tile {
     // A long inner side gives work for more tiles, see `segments_for`.
-    let blocks = p.rows / BLOCK * (p.cols / BLOCK) * std.num.clamp(p.inner / 1024, 1, MOST_SEGMENTS)
+    let rows = if p.lines.is_empty() { p.rows / BLOCK } else { lines_of(p) * blocks_in(p.rows) }
+    let blocks = rows * (p.cols / BLOCK) * std.num.clamp(p.inner * turns_of(p) / 1024, 1, MOST_SEGMENTS)
     let is_turned = p.left.steps[p.left.steps.len() - 1] != 1
-    let best = if blocks < 256 {
+    let best = if !p.lines.is_empty() && blocks >= 3000 {
+        // Each line of blocks has its own address, so few lines and many columns are best.
+        Tile { down: 4, across: 8, unroll: 1 }
+    } else if blocks < 256 {
         Tile { down: 1, across: 1, unroll: 4 }
     } else if blocks < 3000 {
         Tile { down: 2, across: 2, unroll: 2 }
@@ -26,23 +30,38 @@ priv fn tile_for(p: Product) -> Tile {
     } else {
         Tile { down: 8, across: 4, unroll: 2 }
     }
-    Tile { down: std.num.min(best.down, p.rows / BLOCK), across: std.num.min(best.across, p.cols / BLOCK), ..best }
+    Tile { down: std.num.min(best.down, rows), across: std.num.min(best.across, p.cols / BLOCK), ..best }
 }
 
-/// A node as elements of the buffer of `base`: `steps` has the distance for each axis, 0 for an axis of size 1.
-priv struct Strided {
+/// The operand of a product: the distance in memory for each batch axis, then for a row and for a column.
+priv struct Operand {
     base: Var
     steps: Vec<u64>
 }
 
 /// A `MatMul` after the batch axes that fit into the rows went there.
 priv struct Product {
-    left: Strided
-    right: Strided
+    left: Operand
+    right: Operand
     batch: Vec<u64>
+    /// Groups of rows that do not follow each other in the left matrix, for example the lines of an image.
+    /// A tile takes its rows from several lines. The right matrix is the same for all.
+    lines: Vec<Part>
     rows: u64
+    /// The part of the inner side that the loop over blocks walks.
     inner: u64
+    /// The other parts of the inner side. The tile adds the products for each of their places.
+    sums: Vec<Pair>
     cols: u64
+    /// Whether the right matrix has spare places after its last column, see `in_memory`.
+    has_spare_cols: bool
+}
+
+/// The number of places in the parts of the inner side that are not in `inner`.
+priv fn turns_of(p: Product) -> u64 {
+    let turns: u64 = 1
+    for s in p.sums { turns *= s.size }
+    turns
 }
 
 priv const TILE_SOURCE: str = """
@@ -65,55 +84,152 @@ priv const TILE_SOURCE: str = """
 
 priv const BARRIER: str = "simdgroup_barrier(mem_flags::mem_threadgroup);"
 
+/// Whether the kernel of a product is one pass of tiles.
+priv fn is_tiled(f: Graph, node: Node) -> bool {
+    let p = product_of(f, node)
+    fits_tiles(p) && plan_of(p).segments == 1
+}
+
 /// A tile must fit into the result.
 priv fn fits_tiles(p: Product) -> bool { p.rows >= BLOCK && p.cols >= BLOCK }
 
-/// Finds the operands in memory. An operand with a layout that a tile cannot read becomes its own `base`.
+/// Finds the operands in memory. An operand with a layout that a tile cannot read gets its own buffer.
 priv fn product_of(f: Graph, node: Node) -> Product {
-    let left = strided(f, node.args[0])
-    let right = strided(f, node.args[1])
-    loop {
-        let p = merge_batch(f, node, left, right)
-        if !is_loadable(p.left.steps, p.rows, p.inner) {
-            left = whole(f, node.args[0])
-        } else if !is_loadable(p.right.steps, p.inner, p.cols) {
-            right = whole(f, node.args[1])
-        } else {
-            return p
-        }
+    let x = node.args[0]
+    let y = node.args[1]
+    if count(f.nodes[x.id].shape) == 0 || count(f.nodes[y.id].shape) == 0 { return plain_product(f, node) }
+    let left = view_of(f, x)
+    let right = view_of(f, y)
+    product_from(f, node, left, right) ?? product_from(f, node, turned(f, x), right) ?? product_from(f, node, left, turned(f, y)) ?? plain_product(f, node)
+}
+
+/// Both operands with their own buffers: this works for each product.
+priv fn plain_product(f: Graph, node: Node) -> Product {
+    let from = f.nodes[node.args[0].id].shape
+    let rank = from.len()
+    let p = Product {
+        left: Operand { base: node.args[0], steps: steps_of_shape(from) },
+        right: Operand { base: node.args[1], steps: steps_of_shape(f.nodes[node.args[1].id].shape) },
+        batch: from[0..rank - 2].to_vec(),
+        lines: [],
+        rows: from[rank - 2],
+        inner: from[rank - 1],
+        sums: [],
+        cols: node.shape[rank - 1],
+        has_spare_cols: has_spares(node.shape),
     }
+    merge_batch(p)
+}
+
+priv fn steps_of_shape(shape: Vec<u64>) -> Vec<u64> {
+    let steps = strides(in_memory(shape))
+    [if shape[i] == 1 { 0 } else { steps[i] } for i in 0..shape.len()]
+}
+
+/// `.None` when a tile cannot read these layouts, or would lose much time with them.
+priv fn product_from(f: Graph, node: Node, left: View, right: View) -> Option<Product> {
+    let rank = node.shape.len()
+    let rows = joined(left.axes[rank - 2])
+    let cols = joined(right.axes[rank - 1])
+    if cols.len() > 1 { return .None }
+    // The batch axes, and the parts of the rows before the last one.
+    let outer: Vec<Pair> = []
+    for axis in 0..rank - 2 { outer.append_copy(paired(left.axes[axis], right.axes[axis])?) }
+    for i in 1..rows.len() { outer.push(Pair { size: rows[i - 1].size, left: rows[i - 1].step, right: 0 }) }
+    let row = if rows.is_empty() { Part { size: 1, step: 0 } } else { rows[rows.len() - 1] }
+    let col = if cols.is_empty() { Part { size: 1, step: 0 } } else { cols[0] }
+    let sums = paired(left.axes[rank - 1], right.axes[rank - 2])?
+    let inner = Pair { size: 1, left: 0, right: 0 }
+    if !sums.is_empty() {
+        // The order of a sum is free: take the longest part that whole blocks can read.
+        let best = sums.len() - 1
+        for i in 0..sums.len() {
+            let is_good = is_whole(sums[i], row, col)
+            if is_good && (!is_whole(sums[best], row, col) || sums[i].size > sums[best].size) { best = i }
+        }
+        if sums.len() > 1 && !is_whole(sums[best], row, col) { return .None }
+        inner = sums[best]
+        sums = [sums[i] for i in 0..sums.len() if i != best]
+    }
+    let base_shape = f.nodes[right.base.id].shape
+    let left_steps = [p.left for p in outer]
+    left_steps.push(row.step)
+    left_steps.push(inner.left)
+    let right_steps = [p.right for p in outer]
+    right_steps.push(inner.right)
+    right_steps.push(col.step)
+    let p = merge_batch(Product {
+        left: Operand { base: left.base, steps: left_steps },
+        right: Operand { base: right.base, steps: right_steps },
+        batch: [p.size for p in outer],
+        lines: [],
+        rows: row.size,
+        inner: inner.size,
+        sums,
+        cols: col.size,
+        has_spare_cols: col.step == 1 && has_spares(base_shape) && base_shape[base_shape.len() - 1] == col.size,
+    })
+    // Rows in many parts leave little for a tile.
+    if rows.len() > 1 && p.rows < BLOCK { return .None }
+    if is_loadable(p.left.steps, p.rows, p.inner) && is_loadable(p.right.steps, p.inner, p.cols) { .Some(p) } else { .None }
+}
+
+/// Whether blocks fill this part of the inner side, and can read it in both operands.
+priv fn is_whole(p: Pair, row: Part, col: Part) -> bool {
+    p.size % BLOCK == 0 && is_loadable([row.step, p.left], row.size, p.size) && is_loadable([p.right, col.step], p.size, col.size)
 }
 
 /// Many small products with one shared right matrix, as `vmap` makes them, are one product with more rows.
-priv fn merge_batch(f: Graph, node: Node, left: Strided, right: Strided) -> Product {
-    let from = f.nodes[node.args[0].id].shape
-    let rank = from.len()
-    let batch = from[0..rank - 2].to_vec()
-    let rows = from[rank - 2]
-    let x = left.steps.clone()
-    let y = right.steps.clone()
-    while !batch.is_empty() {
-        let axis = batch.len() - 1
-        let size = batch[axis]
-        let is_next_row = y[axis] == 0 && (rows == 1 || x[axis] == rows * x[axis + 1])
+priv fn merge_batch(move p: Product) -> Product {
+    while !p.batch.is_empty() {
+        let axis = p.batch.len() - 1
+        let size = p.batch[axis]
+        let x = p.left.steps
+        let is_next_row = p.right.steps[axis] == 0 && (p.rows == 1 || x[axis] == p.rows * x[axis + 1])
         if size != 1 && !is_next_row { break }
         if size != 1 {
-            if rows == 1 { x[axis + 1] = x[axis] }
-            rows *= size
+            if p.rows == 1 { p.left.steps[axis + 1] = p.left.steps[axis] }
+            p.rows *= size
         }
-        batch.truncate(axis)
-        x = without(x, axis)
-        y = without(y, axis)
+        p.batch.truncate(axis)
+        p.left.steps = without(p.left.steps, axis)
+        p.right.steps = without(p.right.steps, axis)
     }
-    Product {
-        left: Strided { base: left.base, steps: x },
-        right: Strided { base: right.base, steps: y },
-        batch,
-        rows,
-        inner: from[rank - 1],
-        cols: node.shape[rank - 1],
+    while !p.batch.is_empty() && p.right.steps[p.batch.len() - 1] == 0 {
+        let axis = p.batch.len() - 1
+        p.lines.push(Part { size: p.batch[axis], step: p.left.steps[axis] })
+        p.batch.truncate(axis)
+        p.left.steps = without(p.left.steps, axis)
+        p.right.steps = without(p.right.steps, axis)
     }
+    p.lines.reverse()
+    p
 }
+
+priv fn lines_of(p: Product) -> u64 {
+    let lines: u64 = 1
+    for part in p.lines { lines *= part.size }
+    lines
+}
+
+/// The work of a product, cut into tiles.
+@derive(Copy)
+priv struct Plan { tile: Tile, down: u64, across: u64, tiles: u64, segments: u64 }
+
+priv fn plan_of(p: Product) -> Plan {
+    let tile = tile_for(p)
+    let width = tile.across * BLOCK
+    let down = if p.lines.is_empty() {
+        (p.rows + tile.down * BLOCK - 1) / (tile.down * BLOCK)
+    } else {
+        (lines_of(p) * blocks_in(p.rows) + tile.down - 1) / tile.down
+    }
+    let across = (p.cols + width - 1) / width
+    let tiles = count(p.batch) * down * across
+    Plan { tile, down, across, tiles, segments: segments_for(p, tiles) }
+}
+
+priv fn blocks_in(rows: u64) -> u64 { (rows + BLOCK - 1) / BLOCK }
 
 priv fn without(xs: Vec<u64>, index: u64) -> Vec<u64> { [xs[i] for i in 0..xs.len() if i != index] }
 
@@ -124,63 +240,19 @@ priv fn is_loadable(steps: Vec<u64>, rows: u64, cols: u64) -> bool {
     rows < BLOCK || cols < BLOCK || (col == 1 && row >= BLOCK) || (row == 1 && col >= BLOCK)
 }
 
-/// The layout of a node with its own buffer.
-priv fn whole(f: Graph, v: Var) -> Strided { Strided { base: v, steps: memory_steps(f.nodes[v.id].shape) } }
-
-priv fn memory_steps(shape: Vec<u64>) -> Vec<u64> {
-    let steps = strides(in_memory(shape))
-    [if shape[i] == 1 { 0 } else { steps[i] } for i in 0..shape.len()]
-}
-
-/// Looks through index changes. A node without a fixed step for each axis gets its own buffer.
-priv fn strided(f: Graph, v: Var) -> Strided {
-    let node = f.nodes[v.id]
-    match node.op {
-        .Broadcast { shape } => {
-            let from = strided(f, node.args[0])
-            let lead = shape.len() - from.steps.len()
-            Strided { base: from.base, steps: [if i < lead { 0 } else { from.steps[i - lead] } for i in 0..shape.len()] }
-        },
-        .Transpose { perm } => {
-            let from = strided(f, node.args[0])
-            Strided { base: from.base, steps: [from.steps[p] for p in perm] }
-        },
-        .Reshape { shape } => {
-            let from = strided(f, node.args[0])
-            let old = f.nodes[node.args[0].id].shape
-            let has_no_spares = in_memory(old) == old && in_memory(shape) == shape
-            if has_no_spares && from.steps == memory_steps(old) { return Strided { base: from.base, steps: memory_steps(shape) } }
-            // Without order in memory, only axes of size 1 can come and go.
-            if [d for d in old if d != 1] != [d for d in shape if d != 1] { return whole(f, v) }
-            let kept = [from.steps[i] for i in 0..old.len() if old[i] != 1]
-            let steps: Vec<u64> = []
-            let next: u64 = 0
-            for d in shape {
-                if d == 1 {
-                    steps.push(0)
-                } else {
-                    steps.push(kept[next])
-                    next += 1
-                }
-            }
-            Strided { base: from.base, steps }
-        },
-        _ => whole(f, v),
-    }
-}
-
-priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) {
+/// With a second node in `unit`, it calculates and writes only that node, from each number of the product.
+priv fn write_tiles(mut m: Module, f: Graph, unit: Vec<u64>, p: Product) {
+    let id = unit[0]
     let shape = in_memory(f.nodes[id].shape)
     let size = count(shape)
     let z_row = shape[shape.len() - 1]
-    let tile = tile_for(p)
+    let plan = plan_of(p)
+    let Plan { tile, down, across, tiles, segments } = plan
     let height = tile.down * BLOCK
     let width = tile.across * BLOCK
-    let down = (p.rows + height - 1) / height
-    let across = (p.cols + width - 1) / width
-    let tiles = count(p.batch) * down * across
-    let segments = segments_for(p, tiles)
-    let w = new_writer("batch", p.batch)
+    let rows = block_rows(p, tile, z_row)
+    let finish: Option<Finish> = if unit.len() > 1 { .Some(write_finish(mut m, f, id, unit[1], p.cols, z_row)) } else { .None }
+    let w = new_writer()
     let left = m.places[p.left.base.id] ?? 0
     let right = m.places[p.right.base.id] ?? 0
     bind(mut w, left)
@@ -190,72 +262,174 @@ priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) {
         if !m.source.contains(TILE_SOURCE) { m.source.push(TILE_SOURCE) }
         w.body.push("    uint segment = tile / $tiles;\n    tile %= $tiles;\n")
         w.body.push("    uint batch = tile / ${down * across};\n")
-        w.body.push("    uint skip_rows = 0;\n    uint skip_cols = 0;\n")
-        w.body.push("    uint r0 = tile / $across % $down * $height;\n    uint c0 = tile % $across * $width;\n")
+        w.body.push("    uint skip_rows = 0;\n    uint skip_cols = 0;\n    uint r0 = 0;\n    uint c0 = tile % $across * $width;\n")
         // Move the last tile back, so that it is whole.
-        let last_row = p.rows - height
+        if p.lines.is_empty() {
+            let last_row = p.rows - height
+            w.body.push("    r0 = tile / $across % $down * $height;\n")
+            w.body.push("    if (r0 > $last_row) { skip_rows = r0 - $last_row; r0 = $last_row; }\n")
+        } else {
+            write_block_rows(mut w, p, plan, z_row)
+        }
         // An even step keeps the reads fast. The columns after the end are spare places of `y` and `z`.
-        let last_col = if y_col == 1 && y_row % BLOCK == 0 && z_row % BLOCK == 0 { (p.cols + BLOCK - 1) / BLOCK * BLOCK - width } else { p.cols - width }
-        w.body.push("    if (r0 > $last_row) { skip_rows = r0 - $last_row; r0 = $last_row; }\n")
+        let last_col = if p.has_spare_cols && z_row % BLOCK == 0 { (p.cols + BLOCK - 1) / BLOCK * BLOCK - width } else { p.cols - width }
         w.body.push("    if (c0 > $last_col) { skip_cols = c0 - $last_col; c0 = $last_col; }\n")
         let at = split(mut w, "batch", p.batch)
-        w.body.push("    device const float* x = b$left + ulong(r0) * $x_row${batch_offset(at, p.left.steps)};\n")
-        w.body.push("    device const float* y = b$right + ulong(c0) * $y_col${batch_offset(at, p.right.steps)};\n")
-        w.body.push("    device float* z = out + ulong(segment) * $size + ulong(batch) * ${p.rows * z_row} + ulong(r0) * $z_row + c0;\n")
+        w.body.push("    device const float* left = b$left + ulong(r0) * $x_row${batch_offset(at, p.left.steps)};\n")
+        w.body.push("    device const float* right = b$right + ulong(c0) * $y_col${batch_offset(at, p.right.steps)};\n")
+        w.body.push("    device float* z = out + ulong(segment) * $size + ulong(batch) * ${lines_of(p) * p.rows * z_row} + ulong(r0) * $z_row + c0;\n")
         // One block only: more of this memory lets fewer tiles run at the same time.
-        w.body.push("    threadgroup float part[64];\n")
+        let part = if finish.is_some() { tile.down * tile.across * 64 } else { 64 }
+        w.body.push("    threadgroup float part[$part];\n")
         for i in 0..tile.down {
             for j in 0..tile.across { w.body.push("    simdgroup_float8x8 z$i$j(0.0f);\n") }
         }
         let full = p.inner / BLOCK * BLOCK
         let unrolled = full / (tile.unroll * BLOCK) * (tile.unroll * BLOCK)
-        if segments == 1 {
-            write_loop(mut w, p, tile, "0", "$unrolled")
+        let turns = turns_of(p)
+        if turns > 1 {
+            // Each turn adds the products for one place in the other parts of the inner side.
+            w.body.push("    for (uint turn = segment * $turns / $segments; turn < (segment + 1) * $turns / $segments; turn++) {\n")
+            let left_offset = ""
+            let right_offset = ""
+            let after = turns
+            for part in p.sums {
+                after /= part.size
+                left_offset.push(" + ulong(turn / $after % ${part.size}) * ${part.left}")
+                right_offset.push(" + ulong(turn / $after % ${part.size}) * ${part.right}")
+            }
+            w.body.push("    device const float* x = left$left_offset;\n    device const float* y = right$right_offset;\n")
+            write_loop(mut w, p, rows, tile, "0", "$unrolled")
+            if unrolled < full { write_loop(mut w, p, rows, Tile { unroll: 1, ..tile }, "$unrolled", "$full") }
+            w.body.push("    }\n")
         } else {
+            w.body.push("    device const float* x = left;\n    device const float* y = right;\n")
             let pass = tile.unroll * BLOCK
             let length = unrolled / pass / segments * pass
             w.body.push("    ulong begin = segment * $length;\n    ulong end = segment == ${segments - 1} ? $unrolled : begin + $length;\n")
-            write_loop(mut w, p, tile, "begin", "end")
+            write_loop(mut w, p, rows, tile, "begin", "end")
+            // The last segment also takes what is left.
+            w.body.push("    if (segment == ${segments - 1}) {\n")
+            if unrolled < full { write_loop(mut w, p, rows, Tile { unroll: 1, ..tile }, "$unrolled", "$full") }
+            write_rest(mut w, p, rows, tile, full)
+            w.body.push("    }\n")
         }
-        // The last segment also takes what is left.
-        w.body.push("    if (segment == ${segments - 1}) {\n")
-        if unrolled < full { write_loop(mut w, p, Tile { unroll: 1, ..tile }, "$unrolled", "$full") }
-        write_rest(mut w, p, tile, full)
-        w.body.push("    }\n")
-        w.body.push("    if (skip_rows == 0 && skip_cols == 0) {\n")
-        for i in 0..tile.down {
-            for j in 0..tile.across {
-                w.body.push("        simdgroup_store(z$i$j, z + ${i * BLOCK * z_row + j * BLOCK}, $z_row);\n")
+        if finish is .Some(last) {
+            write_finished_blocks(mut w, rows, tile, z_row, last)
+        } else {
+            w.body.push("    if (skip_rows == 0 && skip_cols == 0) {\n")
+            for i in 0..tile.down {
+                for j in 0..tile.across {
+                    w.body.push("        simdgroup_store(z$i$j, z + ${rows[i].out} + ${j * BLOCK}, $z_row);\n")
+                }
             }
-        }
-        w.body.push("    } else {\n")
-        for i in 0..tile.down {
-            for j in 0..tile.across {
-                let rows = "max(skip_rows, ${i * BLOCK}u) - ${i * BLOCK}"
-                let cols = "max(skip_cols, ${j * BLOCK}u) - ${j * BLOCK}"
-                w.body.push("        $BARRIER\n        simdgroup_store(z$i$j, part, 8);\n        $BARRIER\n")
-                w.body.push("        copy_out(part, z + ${i * BLOCK * z_row + j * BLOCK}, $z_row, $rows, $cols, lane);\n")
+            w.body.push("    } else {\n")
+            for i in 0..tile.down {
+                for j in 0..tile.across {
+                    let cols = "max(skip_cols, ${j * BLOCK}u) - ${j * BLOCK}"
+                    w.body.push("        $BARRIER\n        simdgroup_store(z$i$j, part, 8);\n        $BARRIER\n")
+                    w.body.push("        copy_out(part, z + ${rows[i].out} + ${j * BLOCK}, $z_row, ${rows[i].skip}, $cols, lane);\n")
+                }
             }
+            w.body.push("    }\n")
         }
-        w.body.push("    }\n")
+    }
+    if finish is .Some(last) {
+        for n in last.reads { bind(mut w, n) }
+        let out = add_buffer(mut m, size)
+        m.places[unit[1]] = .Some(out)
+        add_kernel(mut m, w, [out], .Tiles { count: tiles })
+        return
     }
     let parts = add_buffer(mut m, size * segments)
     add_kernel(mut m, w, [parts], .Tiles { count: tiles * segments })
     m.places[id] = .Some(if segments == 1 { parts } else { add_parts(mut m, parts, size, segments) })
 }
 
+/// A function that makes and writes the final value from one number of a product.
+priv struct Finish {
+    reads: Vec<u64>
+    call: str
+}
+
+priv fn write_finish(mut m: Module, f: Graph, product: u64, id: u64, cols: u64, z_row: u64) -> Finish {
+    let shape = f.nodes[id].shape
+    let w = new_writer()
+    w.given = .Some(product)
+    // A tile can go past the last column, where the other operands have no numbers.
+    if cols < z_row { w.body.push("    if (i % $z_row >= $cols) return;\n") }
+    w.axes = split(mut w, "i", in_memory(shape))
+    let at = w.axes.clone()
+    let result = element(mut w, m, f, Var { id }, at)
+    let name = "finish${m.kernels.len()}"
+    m.source.push("\nstatic void $name(float value, uint i, device float* out")
+    for n in w.reads { m.source.push(", device const float* b$n") }
+    m.source.push(") {\n${w.body}    out[i] = $result;\n}\n")
+    let operands = std.text.join([", b$n" for n in w.reads], "")
+    Finish { reads: w.reads.clone(), call: "$name(part[e], place, out$operands)" }
+}
+
+priv fn write_finished_blocks(mut w: Writer, rows: Vec<BlockRow>, tile: Tile, z_row: u64, finish: Finish) {
+    let width = tile.across * BLOCK
+    w.body.push("    $BARRIER\n")
+    for i in 0..tile.down {
+        for j in 0..tile.across { w.body.push("    simdgroup_store(z$i$j, part + ${i * BLOCK * width + j * BLOCK}, $width);\n") }
+    }
+    w.body.push("    $BARRIER\n    uint start = uint(z - out);\n")
+    // Each block of rows has a place and a number of rows to leave out.
+    for i in 0..tile.down {
+        w.body.push("    for (uint e = lane; e < ${BLOCK * width}; e += 32) {\n")
+        w.body.push("        uint row = e / $width, col = e % $width;\n        uint place = start + uint(${rows[i].out}) + row * $z_row + col;\n")
+        w.body.push("        if (row >= ${rows[i].skip} && col >= skip_cols) ${finish.call.replace("part[e]", "part[e + ${i * BLOCK * width}]")};\n    }\n")
+    }
+}
+
+/// The text for one line of blocks in a tile: its distance in the left matrix and in the result, and the number of
+/// its first rows that a different tile writes.
+priv struct BlockRow { left: str, out: str, skip: str }
+
+priv fn block_rows(p: Product, tile: Tile, z_row: u64) -> Vec<BlockRow> {
+    let x_row = p.left.steps[p.batch.len()]
+    if !p.lines.is_empty() { return [BlockRow { left: "left$i", out: "out$i", skip: "skip$i" } for i in 0..tile.down] }
+    [BlockRow { left: "${i * BLOCK * x_row}", out: "${i * BLOCK * z_row}", skip: "(max(skip_rows, ${i * BLOCK}u) - ${i * BLOCK})" } for i in 0..tile.down]
+}
+
+/// Finds the line and the rows for each block of rows. The last block of a line moves back, so that it is whole.
+priv fn write_block_rows(mut w: Writer, p: Product, plan: Plan, z_row: u64) {
+    let x_row = p.left.steps[p.batch.len()]
+    let blocks = blocks_in(p.rows)
+    let down = plan.tile.down
+    let last = lines_of(p) * blocks - down
+    w.body.push("    uint first = tile / ${plan.across} % ${plan.down} * $down;\n")
+    for i in 0..down {
+        w.body.push("    uint block$i = min(first, ${last}u) + $i;\n    uint line$i = block$i / $blocks;\n")
+        w.body.push("    uint row$i = min(block$i % $blocks * $BLOCK, ${p.rows - BLOCK}u);\n")
+        w.body.push("    uint skip$i = block$i < first ? $BLOCK : block$i % $blocks * $BLOCK - row$i;\n    skip_rows |= skip$i;\n")
+        let offset = "ulong(row$i) * $x_row"
+        let after = lines_of(p)
+        for part in p.lines {
+            after /= part.size
+            offset.push(" + ulong(line$i / $after % ${part.size}) * ${part.step}")
+        }
+        w.body.push("    ulong left$i = $offset;\n    ulong out$i = (ulong(line$i) * ${p.rows} + row$i) * $z_row;\n")
+    }
+}
+
 /// With few tiles and a long inner side, several tiles share the work for one place, each with a segment of that side.
 priv fn segments_for(p: Product, tiles: u64) -> u64 {
     if tiles == 0 || tiles >= 256 { return 1 }
     let most = std.num.min(512 / tiles, MOST_SEGMENTS)
-    std.num.max(std.num.min(most, p.inner / 256), 1)
+    let turns = turns_of(p)
+    // With several parts, a segment has whole turns.
+    let limit = if turns > 1 { std.num.min(turns, p.inner * turns / 256) } else { p.inner / 256 }
+    std.num.max(std.num.min(most, limit), 1)
 }
 
 /// One thread adds this many numbers, see `CHUNK`.
 const MOST_SEGMENTS: u64 = 64
 
 priv fn add_parts(mut m: Module, parts: u64, size: u64, segments: u64) -> u64 {
-    let w = new_writer("i", [size])
+    let w = new_writer()
     w.body.push("    float total = 0.0f;\n    for (uint r = 0; r < $segments; r++) {\n")
     let value = read(mut w, parts, "r * $size + i")
     w.body.push("    total += $value;\n    }\n    out[i] = total;\n")
@@ -265,13 +439,13 @@ priv fn add_parts(mut m: Module, parts: u64, size: u64, segments: u64) -> u64 {
 }
 
 /// Adds the products for `k` in `from..to`, in steps of whole blocks.
-priv fn write_loop(mut w: Writer, p: Product, tile: Tile, from: str, to: str) {
+priv fn write_loop(mut w: Writer, p: Product, rows: Vec<BlockRow>, tile: Tile, from: str, to: str) {
     let (x_row, x_col, y_row, y_col) = matrix_steps(p)
     w.body.push("    for (ulong k = $from; k < $to; k += ${tile.unroll * BLOCK}) {\n")
     for u in 0..tile.unroll {
         w.body.push("    {\n")
         for i in 0..tile.down {
-            w.body.push("        simdgroup_float8x8 x$i;\n        ${load("x$i", "x + ${i * BLOCK * x_row + u * BLOCK * x_col} + k * $x_col", x_row, x_col)}\n")
+            w.body.push("        simdgroup_float8x8 x$i;\n        ${load("x$i", "x + ${rows[i].left} + ${u * BLOCK * x_col} + k * $x_col", x_row, x_col)}\n")
         }
         for j in 0..tile.across {
             w.body.push("        simdgroup_float8x8 y$j;\n        ${load("y$j", "y + ${j * BLOCK * y_col + u * BLOCK * y_row} + k * $y_row", y_row, y_col)}\n")
@@ -283,13 +457,13 @@ priv fn write_loop(mut w: Writer, p: Product, tile: Tile, from: str, to: str) {
 }
 
 /// Adds the products for the last `k`, when they do not fill a block.
-priv fn write_rest(mut w: Writer, p: Product, tile: Tile, from: u64) {
+priv fn write_rest(mut w: Writer, p: Product, rows: Vec<BlockRow>, tile: Tile, from: u64) {
     let rest = p.inner - from
     if rest == 0 { return }
     let (x_row, x_col, y_row, y_col) = matrix_steps(p)
     w.body.push("    {\n")
     for i in 0..tile.down {
-        write_part(mut w, "x$i", "x + ${i * BLOCK * x_row + from * x_col}, $x_row, $x_col, 8, $rest")
+        write_part(mut w, "x$i", "x + ${rows[i].left} + ${from * x_col}, $x_row, $x_col, 8, $rest")
     }
     for j in 0..tile.across {
         write_part(mut w, "y$j", "y + ${j * BLOCK * y_col + from * y_row}, $y_row, $y_col, $rest, 8")

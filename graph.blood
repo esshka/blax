@@ -43,6 +43,11 @@ pub enum Op {
     /// Arguments of the shapes [lead.., n, rest..] and [lead..]: for each place in `lead`, the part with that number.
     /// The number loses its fraction, and one that is out of range becomes the nearest in range.
     Pick
+    /// Images [batch, height, width, channels] and filters [height, width, channels, new channels], with a step of 1.
+    /// `lower` replaces it with other operations before the calculation.
+    Conv { pad_rows: u64, pad_cols: u64 }
+    /// The numbers along `axis` in the opposite order.
+    Reverse { axis: u64 }
     /// Replaces `axis` with two axes: the number of the window, and the place in it.
     Windows { axis: u64, window: Window }
     /// The opposite: puts the windows back on an axis with `length` numbers, and adds where they overlap.
@@ -146,6 +151,13 @@ priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
             if lead >= args[0].len() || args[0][0..lead].to_vec() != args[1] || args[0][lead] == 0 { return .None }
             .Some([args[0][axis] for axis in 0..args[0].len() if axis != lead])
         },
+        .Conv { pad_rows, pad_cols } => {
+            if args[0].len() != 4 || args[1].len() != 4 || args[0][3] != args[1][2] { return .None }
+            let rows = window_count(Window { size: args[1][0], pad: pad_rows }, args[0][1])?
+            let cols = window_count(Window { size: args[1][1], pad: pad_cols }, args[0][2])?
+            .Some([args[0][0], rows, cols, args[1][3]])
+        },
+        .Reverse { axis } => if axis < args[0].len() { .Some(args[0].clone()) } else { .None },
         .Windows { axis, window } => {
             if axis >= args[0].len() { return .None }
             let shape = args[0][0..axis].to_vec()

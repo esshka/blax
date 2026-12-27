@@ -2,7 +2,8 @@ namespace blax
 
 /// Runs the graph on the CPU.
 // ponytail: keeps each value to the end, free it after its last use if memory gets tight
-pub fn Graph.eval(f: Graph, move inputs: Vec<Tensor>) -> Vec<Tensor> fails { Error } {
+pub fn Graph.eval(graph: Graph, move inputs: Vec<Tensor>) -> Vec<Tensor> fails { Error } {
+    let f = lower(graph)?
     check_inputs(f.input_shapes(), inputs)?
     let values: Vec<Tensor> = Vec.with_capacity(f.nodes.len())
     let next: u64 = 0
@@ -48,6 +49,13 @@ priv fn compute(node: Node, arg: u64 -> view Tensor from { arg }) -> Tensor {
                 for k in 0..size { out.push(arg(0).data[start + k]) }
             }
             out
+        },
+        // `lower` replaced it.
+        .Conv { .. } => [],
+        .Reverse { axis } => {
+            let size = count(shape[axis + 1..].to_vec())
+            let n = shape[axis]
+            [arg(0).data[(i / (n * size) * n + n - 1 - i / size % n) * size + i % size] for i in 0..count(shape)]
         },
         .Windows { axis, window } => {
             let out: Vec<f64> = Vec.filled(count(shape), 0.0)

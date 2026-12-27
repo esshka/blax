@@ -54,14 +54,15 @@ priv struct Module {
 /// The body of one kernel.
 priv struct Writer {
     body: str
-    /// The variable `flat` is the place of the index `axes` in a buffer for `shape`.
-    flat: str
+    /// The index of the thread on each axis.
     axes: Vec<str>
-    shape: Vec<u64>
     reads: Vec<u64>
     lines: u64
     /// The variable that holds a node at an index.
     seen: Map<str, str>
+    /// A node whose value for this thread is in the variable `value`.
+    given: Option<u64>
+    indexes: Indexes
 }
 
 /// The shape of a buffer for values of `shape`. Long rows get spare places at the end, so that each row starts at
@@ -74,7 +75,7 @@ pub fn in_memory(shape: Vec<u64>) -> Vec<u64> {
 
 /// Each `Sum`, `MaxOver`, `MatMul`, output and shared value gets a kernel. Other operations fuse into the kernel that uses them.
 pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
-    let f = prune(graph)?
+    let f = prune(lower(graph)?)?
     let m = Module {
         source: "#include <metal_stdlib>\nusing namespace metal;\n#pragma METAL fp math_mode(safe)\n",
         inputs: f.inputs.len(),
@@ -95,7 +96,7 @@ pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
             .Sum { .. } | .MaxOver { .. } | .Overlap { .. } => write_reduction(mut m, f, unit[0]),
             .MatMul => {
                 let p = product_of(f, f.nodes[unit[0]])
-                if fits_tiles(p) { write_tiles(mut m, f, unit[0], p) } else { write_reduction(mut m, f, unit[0]) }
+                if fits_tiles(p) { write_tiles(mut m, f, unit, p) } else { write_reduction(mut m, f, unit[0]) }
             },
             _ => write_map(mut m, f, unit),
         }
@@ -127,7 +128,7 @@ priv fn find_stages(m: Module) -> Vec<Vec<u64>> {
 }
 
 /// A kernel can calculate this many lines again for a changed index. Longer code gets a buffer.
-const MOST_COPIED: u64 = 16
+const MOST_COPIED: u64 = 48
 
 /// The nodes that get a kernel and a buffer.
 priv fn find_roots(f: Graph) -> Vec<bool> {
@@ -152,7 +153,7 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
         if is_index_change(node.op) || node.op is .Overlap { .. } {
             let base = node.args[0]
             while is_index_change(f.nodes[base.id].op) { base = f.nodes[base.id].args[0] }
-            let is_one_to_one = node.op is .Transpose { .. } | .Reshape { .. } | .Broadcast { .. }
+            let is_one_to_one = node.op is .Transpose { .. } | .Reshape { .. } | .Reverse { .. } | .Broadcast { .. }
             let is_short = is_one_to_one && lines[base.id] <= MOST_COPIED
             if !(is_short || node.op is .Broadcast { .. } || f.nodes[base.id].op is .Const { .. }) {
                 roots[base.id] = true
@@ -160,20 +161,21 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
             }
         }
     }
-    // A value for two kernels gets a buffer. If not, each kernel calculates all code before it again.
-    let nobody = f.nodes.len()
-    let many = nobody + 1
-    // The one kernel that uses each node.
-    let users: Vec<u64> = Vec.filled(f.nodes.len(), nobody)
+    // The kernels that use each node.
+    let users: Vec<Vec<u64>> = [[] for _ in 0..f.nodes.len()]
     let id = f.nodes.len()
     while id > 0 {
         id -= 1
-        let op = f.nodes[id].op
-        let is_cheap = op is .Const { .. } || is_index_change(op)
-        if users[id] == many && !is_cheap { roots[id] = true }
-        let user = if roots[id] { id } else { users[id] }
-        for a in f.nodes[id].args {
-            users[a.id] = if users[a.id] == nobody || users[a.id] == user { user } else { many }
+        let node = f.nodes[id]
+        let is_cheap = node.op is .Const { .. } || is_index_change(node.op)
+        if users[id].len() > 1 && !roots[id] && !is_cheap {
+            roots[id] = lines[id] > MOST_COPIED || !is_cheaper_twice(f, roots, id, users[id].len())
+        }
+        let mine: Vec<u64> = if roots[id] { [id] } else { users[id].clone() }
+        for a in node.args {
+            for user in mine {
+                if !users[a.id].contains(user) { users[a.id].push(user) }
+            }
         }
     }
     for v in f.inputs { roots[v.id] = false }
@@ -182,7 +184,16 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
 
 /// These only read their argument at a different index.
 priv fn is_index_change(op: Op) -> bool {
-    op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } | .Pick | .Windows { .. }
+    op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } | .Reverse { .. } | .Pick | .Windows { .. }
+}
+
+/// The memory is slower than the arithmetic. So this compares only the numbers that go through the memory:
+/// each kernel reads the sources of the value, or one kernel does it and writes the value for all others.
+priv fn is_cheaper_twice(f: Graph, roots: Vec<bool>, id: u64, kernels: u64) -> bool {
+    let size = count(f.nodes[id].shape)
+    let sources: u64 = 0
+    for n in sources_of(f, roots, id).nodes { sources += count(f.nodes[n].shape) }
+    sources * kernels <= sources + size + size * kernels
 }
 
 /// What a kernel for a root reads: inputs and other roots.
@@ -190,27 +201,57 @@ priv struct Sources {
     nodes: Vec<u64>
     /// Those that it reads at a different index than its own.
     moved: Vec<u64>
+    /// Those of `moved` that are also at a different place in memory. A `reshape` alone keeps the place.
+    displaced: Vec<u64>
 }
 
+/// Where a value is, seen from the thread that uses it.
+@derive(Copy, Eq, Hash)
+priv enum Position { Same, SamePlace, Other }
+
 priv fn sources_of(f: Graph, roots: Vec<bool>, id: u64) -> Sources {
-    let out = Sources { nodes: [], moved: [] }
-    let seen: Set<(u64, bool)> = Set.new()
-    let open: Vec<(u64, bool)> = [(id, false)]
+    let out = Sources { nodes: [], moved: [], displaced: [] }
+    let seen: Set<(u64, Position)> = Set.new()
+    let open: Vec<(u64, Position)> = [(id, .Same)]
     while (try open.pop()).ok() is .Some(next) {
-        let (node, was_moved) = next
-        let op = f.nodes[node].op
-        let is_moved = was_moved || op is .Overlap { .. } || is_index_change(op)
-        for a in f.nodes[node].args {
-            if !seen.insert((a.id, is_moved)) { continue }
+        let (at, before) = next
+        let node = f.nodes[at]
+        let position: Position = if node.op is .Reshape { .. } && before != .Other {
+            if has_spares(node.shape) || has_spares(f.nodes[node.args[0].id].shape) { .Other } else { .SamePlace }
+        } else if node.op is .Overlap { .. } || is_index_change(node.op) {
+            .Other
+        } else {
+            before
+        }
+        for a in node.args {
+            if !seen.insert((a.id, position)) { continue }
             if roots[a.id] || f.nodes[a.id].op is .Input { .. } {
                 if !out.nodes.contains(a.id) { out.nodes.push(a.id) }
-                if is_moved && !out.moved.contains(a.id) { out.moved.push(a.id) }
+                if position != .Same && !out.moved.contains(a.id) { out.moved.push(a.id) }
+                if position == .Other && !out.displaced.contains(a.id) { out.displaced.push(a.id) }
             } else {
-                open.push((a.id, is_moved))
+                open.push((a.id, position))
             }
         }
     }
     out
+}
+
+priv fn has_spares(shape: Vec<u64>) -> bool { in_memory(shape) != shape }
+
+/// Whether the kernel of the tiled product `head` can also make the root `id` from each number, before it writes.
+/// This saves a trip through the memory. Other large operands would cost more, because tiles read them out of order.
+priv fn can_finish(f: Graph, head: u64, id: u64, from: Sources) -> bool {
+    let product = f.nodes[head]
+    let shape = f.nodes[id].shape
+    let size = count(shape)
+    if !(product.op is .MatMul) || !from.nodes.contains(head) || from.displaced.contains(head) { return false }
+    let is_same_layout = shape == product.shape || (size == count(product.shape) && !has_spares(shape) && !has_spares(product.shape))
+    let others: u64 = 0
+    for n in from.nodes {
+        if n != head { others += count(f.nodes[n].shape) }
+    }
+    is_same_layout && others * 4 <= size && is_tiled(f, product)
 }
 
 /// Metal allows 31 buffers for a kernel.
@@ -223,6 +264,14 @@ priv fn find_units(f: Graph, roots: Vec<bool>) -> Vec<Vec<u64>> {
     // For each unit, all nodes that it reads.
     let reads: Vec<Vec<u64>> = []
     let unit_of: Vec<Option<u64>> = Vec.filled(f.nodes.len(), .None)
+    // The number of kernels and outputs that read each node.
+    let readers: Vec<u64> = Vec.filled(f.nodes.len(), 0)
+    for v in f.outputs { readers[v.id] += 1 }
+    for id in 0..f.nodes.len() {
+        if roots[id] {
+            for n in sources_of(f, roots, id).nodes { readers[n] += 1 }
+        }
+    }
     for id in 0..f.nodes.len() {
         if !roots[id] { continue }
         let from = sources_of(f, roots, id)
@@ -230,12 +279,14 @@ priv fn find_units(f: Graph, roots: Vec<bool>) -> Vec<Vec<u64>> {
         if is_map(f.nodes[id].op) {
             for u in 0..units.len() {
                 let first = f.nodes[units[u][0]]
-                if !is_map(first.op) || first.shape != f.nodes[id].shape { continue }
+                let head = units[u][0]
+                let is_finish = units[u].len() == 1 && readers[head] == 1 && can_finish(f, head, id, from)
+                if !is_finish && (!is_map(first.op) || first.shape != f.nodes[id].shape) { continue }
                 let shares = from.nodes.any { n => units[u].contains(n) || (count(f.nodes[n].shape) > 1 && reads[u].contains(n)) }
                 let fresh = [n for n in from.nodes if !reads[u].contains(n) && !units[u].contains(n)]
                 let fits = units[u].len() + 1 + reads[u].len() + fresh.len() <= MOST_BUFFERS
                 // The value of a member exists only at the index of the thread.
-                let is_at_index = !from.moved.any({ n => units[u].contains(n) })
+                let is_at_index = is_finish || !from.moved.any({ n => units[u].contains(n) })
                 if shares && fits && is_at_index && !from.nodes.any({ n => !units[u].contains(n) && depends(unit_of, reads, n, u) }) {
                     home = .Some(u)
                     break
@@ -283,8 +334,8 @@ priv fn depends(unit_of: Vec<Option<u64>>, reads: Vec<Vec<u64>>, node: u64, targ
     false
 }
 
-priv fn new_writer(move flat: str, shape: Vec<u64>) -> Writer {
-    Writer { body: "", flat, axes: [], shape: shape.clone(), reads: [], lines: 0, seen: Map.new() }
+priv fn new_writer() -> Writer {
+    Writer { body: "", axes: [], reads: [], lines: 0, seen: Map.new(), given: .None, indexes: new_indexes() }
 }
 
 /// Returns the number of the new buffer.
@@ -315,7 +366,7 @@ priv fn add_kernel(mut m: Module, w: Writer, move writes: Vec<u64>, grid: Grid) 
 /// One thread for each element of the nodes in `unit`, which have equal shapes.
 priv fn write_map(mut m: Module, f: Graph, unit: Vec<u64>) {
     let shape = f.nodes[unit[0]].shape
-    let w = new_writer("i", shape)
+    let w = new_writer()
     let size = count(in_memory(shape))
     if size > 0 {
         w.axes = split_places(mut w, "i", shape)
@@ -336,7 +387,7 @@ priv fn write_map(mut m: Module, f: Graph, unit: Vec<u64>) {
 }
 
 priv fn write_copy(mut m: Module, buffer: u64, size: u64) -> u64 {
-    let w = new_writer("i", [size])
+    let w = new_writer()
     let value = read(mut w, buffer, "i")
     w.body.push("    out[i] = $value;\n")
     let out = add_buffer(mut m, size)
@@ -362,7 +413,7 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) {
     let partial: Option<u64> = .None
     loop {
         let chunks = std.num.max((items + CHUNK - 1) / CHUNK, 1)
-        let w = new_writer("o", node.shape)
+        let w = new_writer()
         if places > 0 {
             // Neighbour threads read neighbour columns, which are often in one line of the cache.
             w.body.push("    uint o = i % $places;\n")
@@ -437,10 +488,13 @@ priv fn reduction_term(mut w: Writer, m: Module, f: Graph, node: Node, reduced: 
 /// Writes the code for one element of `v` and returns its variable.
 priv fn element(mut w: Writer, m: Module, f: Graph, v: Var, at: Vec<str>) -> str {
     let node = f.nodes[v.id]
+    if w.given is .Some(id) {
+        if id == v.id { return "value" }
+    }
     let key = "${v.id}:${std.text.join(at, ",")}"
     if w.seen.lookup(key) is .Some(name) { return name }
     let name: str = if m.places[v.id] is .Some(buffer) {
-        let index = place(w, at, node.shape)
+        let index = place(mut w, at, node.shape)
         read(mut w, buffer, index)
     } else {
         match node.op {
@@ -473,25 +527,29 @@ priv fn element(mut w: Writer, m: Module, f: Graph, v: Var, at: Vec<str>) -> str
                 let value = element(mut w, m, f, node.args[0], back)
                 if window.pad == 0 { value } else { line(mut w, "$place >= 0 && $place < $length ? $value : 0.0f") }
             },
+            .Reverse { axis } => {
+                let back: Vec<str> = at.clone()
+                back[axis] = "(${node.shape[axis] - 1} - ${at[axis]})"
+                element(mut w, m, f, node.args[0], back)
+            },
             .Transpose { perm } => {
                 let back: Vec<str> = at.clone()
                 for i in 0..perm.len() { back[perm[i]] = at[i].clone() }
                 element(mut w, m, f, node.args[0], back)
             },
             .Reshape { shape } => {
-                let flat = offset(w, at, shape)
-                let back = split(mut w, flat, f.nodes[node.args[0].id].shape)
+                let back = reshaped(mut w, at, shape, f.nodes[node.args[0].id].shape)
                 element(mut w, m, f, node.args[0], back)
             },
             .Const { value } => {
                 let code = if is_uniform(value) {
                     "as_type<float>(${bits_of(value.data[0])}) /* ${value.data[0]} */"
                 } else {
-                    "as_type<float>(c${v.id}[${offset(w, at, value.shape)}])"
+                    "as_type<float>(c${v.id}[${linear(mut w, at, value.shape)}])"
                 }
                 line(mut w, code)
             },
-            .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Overlap { .. } | .Sum { .. } | .MaxOver { .. } | .Input { .. } => {
+            .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Conv { .. } | .Overlap { .. } | .Sum { .. } | .MaxOver { .. } | .Input { .. } => {
                 let args: Vec<str> = []
                 for a in node.args { args.push(element(mut w, m, f, a, at)) }
                 line(mut w, formula(node.op, args))
@@ -518,7 +576,7 @@ priv fn formula(op: Op, args: Vec<str>) -> str {
         .Less => "${args[0]} < ${args[1]} ? 1.0f : 0.0f",
         .Select => "${args[0]} != 0.0f ? ${args[1]} : ${args[2]}",
         // These always have a buffer or their own code. The bad name makes Metal refuse the source.
-        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Overlap { .. } | .Windows { .. } | .Pick | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
+        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Overlap { .. } | .Conv { .. } | .Reverse { .. } | .Windows { .. } | .Pick | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
     }
 }
 
@@ -551,38 +609,6 @@ priv fn split_places(mut w: Writer, flat: str, shape: Vec<u64>) -> Vec<str> {
         w.body.push("    if (${at[last]} >= ${shape[last]}) return;\n")
     }
     at
-}
-
-/// Writes the index on each axis of `shape` for the row-major offset `flat`.
-priv fn split(mut w: Writer, flat: str, shape: Vec<u64>) -> Vec<str> {
-    let steps = strides(shape)
-    let at: Vec<str> = []
-    for axis in 0..shape.len() {
-        if shape[axis] == 1 {
-            at.push("0")
-        } else {
-            let name = "a${w.lines}"
-            w.lines += 1
-            w.body.push("    uint $name = ($flat) / ${steps[axis]} % ${shape[axis]};\n")
-            at.push(name)
-        }
-    }
-    at
-}
-
-/// The place of an index in the buffer of a value.
-priv fn place(w: Writer, at: Vec<str>, shape: Vec<u64>) -> str {
-    if at == w.axes && shape == w.shape { w.flat.clone() } else { index_with(at, shape, strides(in_memory(shape))) }
-}
-
-/// The row-major number of an index, without spare places.
-priv fn offset(w: Writer, at: Vec<str>, shape: Vec<u64>) -> str {
-    if at == w.axes && shape == w.shape && in_memory(shape) == shape { w.flat.clone() } else { index_with(at, shape, strides(shape)) }
-}
-
-priv fn index_with(at: Vec<str>, shape: Vec<u64>, steps: Vec<u64>) -> str {
-    let terms = ["${at[axis]} * ${steps[axis]}" for axis in 0..shape.len() if at[axis] != "0"]
-    if terms.is_empty() { "0" } else { std.text.join(terms, " + ") }
 }
 
 priv fn is_uniform(t: Tensor) -> bool { t.data.all { x => x.to_bits() == t.data[0].to_bits() } }

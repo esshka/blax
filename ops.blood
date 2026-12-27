@@ -62,21 +62,72 @@ pub fn Builder.windows(mut b: Builder, x: Var, axis: u64, window: Window) -> Var
     emit(mut b, .Windows { axis, window }, [x])
 }
 
+/// Puts `count` zeros before and after `axis`.
+pub fn Builder.pad(mut b: Builder, x: Var, axis: u64, count: u64) -> Var {
+    if count == 0 { return x }
+    let shape = b.shape(x)
+    let out = b.windows(x, axis, Window { size: 1, pad: count })
+    if axis < shape.len() { shape[axis] += 2 * count }
+    b.reshape(out, shape)
+}
+
 /// Images [batch, height, width, channels] and filters [height, width, channels, new channels].
 pub fn Builder.conv(mut b: Builder, x: Var, filters: Var, step: u64, pad: u64) -> Var {
-    let from = b.shape(x)
     let kernel = b.shape(filters)
-    if from.len() != 4 || kernel.len() != 4 {
-        if b.error is .None { b.error = .Some(.Shape { op: .MatMul, args: [from, kernel] }) }
-        return x
+    // `Conv` has a fast derivative, but not for all forms.
+    let is_plain = step != 1 && b.shape(x).len() == 4 && kernel.len() == 4
+    if is_plain || (kernel.len() == 4 && (pad >= kernel[0] || pad >= kernel[1])) {
+        return conv_from_parts(mut b, x, filters, step, pad, pad)
     }
-    let parts = image_windows(mut b, x, Window { size: kernel[0], step, pad }, Window { size: kernel[1], step, pad })
-    let shape = b.shape(parts)
+    emit(mut b, .Conv { pad_rows: pad, pad_cols: pad }, [x, filters])
+}
+
+/// A convolution as one matrix product.
+priv fn conv_from_parts(mut b: Builder, x: Var, filters: Var, step: u64, pad_rows: u64, pad_cols: u64) -> Var {
+    let kernel = b.shape(filters)
+    let rows = conv_rows(mut b, x, kernel, step, pad_rows, pad_cols)
+    let shape = b.shape(rows.parts)
     if b.error is .Some(_) { return x }
-    // Each window becomes a row, so that the convolution is one matrix product.
-    let rows = b.reshape(parts, [shape[0] * shape[1] * shape[2], shape[3] * shape[4] * shape[5]])
-    let out = b.matmul(rows, b.reshape(filters, [kernel[0] * kernel[1] * kernel[2], kernel[3]]))
+    let out = b.matmul(rows.matrix, b.reshape(filters, [kernel[0] * kernel[1] * kernel[2], kernel[3]]))
     b.reshape(out, [shape[0], shape[1], shape[2], kernel[3]])
+}
+
+@derive(Copy)
+priv struct ConvRows {
+    /// [batch, rows, columns, filter height, filter width, channels]
+    parts: Var
+    /// The same numbers with a row for each window.
+    matrix: Var
+}
+
+priv fn conv_rows(mut b: Builder, x: Var, kernel: Vec<u64>, step: u64, pad_rows: u64, pad_cols: u64) -> ConvRows {
+    // The padding comes first, so that the many reads of the windows need no checks for the edge.
+    let wide = b.pad(b.pad(x, 1, pad_rows), 2, pad_cols)
+    let parts = image_windows(mut b, wide, Window { size: kernel[0], step }, Window { size: kernel[1], step })
+    let shape = b.shape(parts)
+    if b.error is .Some(_) { return ConvRows { parts, matrix: x } }
+    let matrix = b.reshape(parts, [shape[0] * shape[1] * shape[2], shape[3] * shape[4] * shape[5]])
+    ConvRows { parts, matrix }
+}
+
+pub fn Builder.reverse(mut b: Builder, x: Var, axis: u64) -> Var { emit(mut b, .Reverse { axis }, [x]) }
+
+/// Replaces each `Conv` with the operations that calculate it.
+priv fn lower(f: Graph) -> Graph fails { Error } {
+    if !f.nodes.any({ n => n.op is .Conv { .. } }) { return f.clone() }
+    let b = new_builder()
+    let vars: Vec<Var> = []
+    for node in f.nodes {
+        let args = [vars[a.id] for a in node.args]
+        let v = match node.op {
+            .Input { shape } => b.input(shape.clone()),
+            .Conv { pad_rows, pad_cols } => conv_from_parts(mut b, args[0], args[1], 1, pad_rows, pad_cols),
+            _ => emit(mut b, node.op.clone(), args),
+        }
+        vars.push(v)
+    }
+    // Convolutions of the same images share their windows.
+    finish(move b, [vars[v.id] for v in f.outputs])?.simplify()?
 }
 
 /// The largest number of each `size` x `size` square of images [batch, height, width, channels].

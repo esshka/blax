@@ -73,10 +73,10 @@ bench/run.sh
 
 | Network | Batch | blax | MLX 0.33.0 |
 |---|---:|---:|---:|
-| 784-128-10 | 64 | **78 ms** | 119 ms |
-| 784-512-10 | 256 | **45 ms** | 52 ms |
-| 784-2048-10 | 256 | **104 ms** | 114 ms |
-| two convolutions, two pools, two layers | 256 | **944 ms** | 1128 ms |
+| 784-128-10 | 64 | **78 ms** | 117 ms |
+| 784-512-10 | 256 | **43 ms** | 52 ms |
+| 784-2048-10 | 256 | **99 ms** | 114 ms |
+| two convolutions, two pools, two layers | 256 | **585 ms** | 1133 ms |
 
 MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here.
 
@@ -116,7 +116,9 @@ A plain network, such as the one for MNIST, gains almost nothing from this.
 - **Operations are an `enum`.** When you add one, the Blood compiler names almost every place that has no rule for it.
 - **Kernels fuse.** `tanh(x * w + b)` is one shader. Results that share data come from one shader too, which reads the data once.
 - **`matmul` uses tiles of 8 × 8 SIMD blocks.** The compiler picks the tile for the size, and reads transposed or broadcast matrices in place. `vmap` over vectors with a shared matrix becomes one large product.
-- **A convolution is `windows` and `matmul`.** `windows` only changes the order of reading. Its derivative is `overlap`, which adds the windows back, and the other way round.
+- **A convolution is a `matmul` over the windows of an image.** The tiles read the windows directly from the image, so nothing writes them to memory. The derivative for the images is a convolution again.
+- **Memory is the limit, not arithmetic.** The compiler counts the numbers that go through memory. It calculates a value twice when this is cheaper than to store it, and a `matmul` tile adds the bias and applies `relu` before it writes.
+- **Indexes have an algebra.** `reshape` and `transpose` cancel out in the shader code, in place of a division for each step.
 - **`Loop` swaps buffers** between the steps, so no data goes back to the CPU.
 
 | File | Content |
@@ -125,7 +127,8 @@ A plain network, such as the one for MNIST, gains almost nothing from this.
 | `eval.blood` | the interpreter for the CPU, which is also the reference for the GPU tests |
 | `grad.blood`, `vmap.blood` | derivatives and batches |
 | `simplify.blood`, `products.blood` | fewer nodes, and cheaper matrix products |
-| `msl.blood`, `gemm.blood` | the compiler to Metal source |
+| `msl.blood`, `index.blood` | the compiler to Metal source |
+| `gemm.blood`, `layout.blood` | the tiles for `matmul`, and how they read other layouts |
 | `adam.blood` | the optimizer |
 | `metal/` | the only package that calls the system |
 | `mnist/` | the training program: `mnist.main [hidden size \| conv] [batch size]` |
@@ -133,11 +136,11 @@ A plain network, such as the one for MNIST, gains almost nothing from this.
 
 ## Tests
 
-The 58 tests check random graphs, not only examples: derivatives against numeric ones, `vmap` against a loop, `optimize` against the original graph, and the GPU against the interpreter. The tiled `matmul` must equal three plain loops exactly, and a convolution must equal its definition.
+The 62 tests check random graphs, not only examples: derivatives against numeric ones, `vmap` against a loop, `optimize` against the original graph, and the GPU against the interpreter. The tiled `matmul` must equal three plain loops exactly, and a convolution must equal its definition.
 
 ## Limits
 
-- 21 operations. There are no loops or conditions inside a graph.
+- 23 operations. There are no loops or conditions inside a graph.
 - The GPU calculates in `f32`, the CPU in `f64`. There are no other number types.
 - The interpreter for the CPU is simple and slow. It is there to check the GPU.
 - Only Metal. There is no backend for NVIDIA or for TPUs.

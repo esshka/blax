@@ -1,7 +1,8 @@
 namespace blax
 
 /// Runs `f` on `size` examples in one graph. Each input in `batched` gets a new first axis, and so does each output.
-pub fn Graph.vmap(f: Graph, size: u64, batched: Vec<u64>) -> Graph fails { Error } {
+pub fn Graph.vmap(graph: Graph, size: u64, batched: Vec<u64>) -> Graph fails { Error } {
+    let f = lower(graph)?
     for index in batched {
         if index >= f.inputs.len() { fail Error.NoInput { index, inputs: f.inputs.len() } }
     }
@@ -51,9 +52,10 @@ priv fn widen(mut b: Builder, x: Var, size: u64) -> Var {
 priv fn emit_wide(mut b: Builder, op: Op, args: Vec<Var>, size: u64) -> Var {
     match op {
         // ponytail: `matmul` copies a shared matrix for each example, merge the batch axis into the rows if it gets slow
-        .Input { .. } | .Const { .. } | .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Pick => {
+        .Input { .. } | .Const { .. } | .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Pick | .Conv { .. } => {
             emit(mut b, op.clone(), args.clone())
         },
+        .Reverse { axis } => b.reverse(args[0], axis + 1),
         .Windows { axis, window } => b.windows(args[0], axis + 1, window),
         .Overlap { axis, window, length } => emit(mut b, .Overlap { axis: axis + 1, window, length }, args.clone()),
         .Transpose { perm } => b.transpose(args[0], prepend(0, [p + 1 for p in perm])),

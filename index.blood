@@ -1,0 +1,138 @@
+namespace blax
+
+/// An index that is a digit of a larger one: `parent / step % size`.
+@derive(Eq)
+priv struct Digit { parent: str, step: u64, size: u64 }
+
+/// The index variables of a kernel. Each has one name, so that equal indexes give equal code.
+priv struct Indexes {
+    /// What a variable is made of. Others are only themselves.
+    digits: Map<str, Digit>
+    /// The number of values of a variable, when it is known.
+    sizes: Map<str, u64>
+    /// The variable for the text of an index.
+    names: Map<str, str>
+}
+
+priv fn new_indexes() -> Indexes { Indexes { digits: Map.new(), sizes: Map.new(), names: Map.new() } }
+
+/// The digit for the index `name` on an axis with `size` places.
+priv fn digit_of(mut w: Writer, name: str, size: u64) -> Digit {
+    if w.indexes.digits.lookup(name) is .Some(d) {
+        if d.size == size { return d }
+    }
+    if w.indexes.sizes.lookup(name).is_none() { w.indexes.sizes.insert(name.clone(), size) }
+    Digit { parent: name.clone(), step: 1, size }
+}
+
+/// The variable for `d`. It writes a line for a new one.
+priv fn name_of(mut w: Writer, d: Digit) -> str {
+    if d.size == 1 { return "0" }
+    let full = w.indexes.sizes.lookup(d.parent) ?? d.step * d.size
+    if d.step == 1 && d.size == full { return d.parent.clone() }
+    let text = "(${d.parent})"
+    if d.step != 1 { text.push(" / ${d.step}") }
+    // The first digit is always in range.
+    if d.step * d.size != full { text.push(" % ${d.size}") }
+    let name = index_variable(mut w, text)
+    w.indexes.digits.insert(name.clone(), Digit { parent: d.parent.clone(), step: d.step, size: d.size })
+    name
+}
+
+priv fn index_variable(mut w: Writer, text: str) -> str {
+    if w.indexes.names.lookup(text) is .Some(name) { return name }
+    let name = "a${w.lines}"
+    w.lines += 1
+    w.body.push("    uint $name = $text;\n")
+    w.indexes.names.insert(text.clone(), name.clone())
+    name
+}
+
+/// A digit, and the distance of its places in memory.
+priv struct Term { digit: Digit, step: u64 }
+
+/// The sum of the terms as text. Neighbour digits of one parent that are also neighbours in memory become one.
+priv fn sum_of(mut w: Writer, terms: Vec<Term>) -> str {
+    let left: Vec<Term> = []
+    for t in terms {
+        if t.digit.size == 1 || t.step == 0 { continue }
+        let n = left.len()
+        let is_next = n > 0 && left[n - 1].digit.parent == t.digit.parent && left[n - 1].digit.step == t.digit.step * t.digit.size && left[n - 1].step == t.step * t.digit.size
+        if is_next {
+            let size = left[n - 1].digit.size * t.digit.size
+            left[n - 1] = Term { digit: Digit { parent: t.digit.parent.clone(), step: t.digit.step, size }, step: t.step }
+        } else {
+            left.push(t.clone())
+        }
+    }
+    let texts: Vec<str> = []
+    for t in left {
+        let name = name_of(mut w, t.digit)
+        texts.push(if t.step == 1 { name } else { "$name * ${t.step}" })
+    }
+    if texts.is_empty() { "0" } else { std.text.join(texts, " + ") }
+}
+
+/// The index on each axis of `shape` for the row-major number `flat`, which is a variable.
+priv fn split(mut w: Writer, flat: str, shape: Vec<u64>) -> Vec<str> {
+    w.indexes.sizes.insert(flat.clone(), count(shape))
+    let steps = strides(shape)
+    let at: Vec<str> = []
+    for axis in 0..shape.len() {
+        at.push(name_of(mut w, Digit { parent: flat.clone(), step: steps[axis], size: shape[axis] }))
+    }
+    at
+}
+
+/// The place of an index in the buffer of a value.
+priv fn place(mut w: Writer, at: Vec<str>, shape: Vec<u64>) -> str {
+    let wide = in_memory(shape)
+    linear(mut w, at, wide)
+}
+
+/// The row-major number of the index `at` in `shape`.
+priv fn linear(mut w: Writer, at: Vec<str>, shape: Vec<u64>) -> str {
+    let steps = strides(shape)
+    let terms: Vec<Term> = []
+    for axis in 0..shape.len() { terms.push(Term { digit: digit_of(mut w, at[axis], shape[axis]), step: steps[axis] }) }
+    sum_of(mut w, terms)
+}
+
+/// The index in `to` for the index `at` in `from`, when both have the same numbers in the same order.
+priv fn reshaped(mut w: Writer, at: Vec<str>, from: Vec<u64>, to: Vec<u64>) -> Vec<str> {
+    let digits: Vec<Digit> = []
+    for axis in 0..from.len() {
+        if from[axis] != 1 { digits.push(digit_of(mut w, at[axis], from[axis])) }
+    }
+    let out: Vec<str> = Vec.filled(to.len(), "0")
+    let axis = to.len()
+    while axis > 0 {
+        axis -= 1
+        let need = to[axis]
+        // The terms for this axis, from the last to the first.
+        let terms: Vec<Term> = []
+        let step: u64 = 1
+        while need > 1 {
+            let last = digits.len() - 1
+            let d = digits[last].clone()
+            if need % d.size == 0 {
+                digits.truncate(last)
+                need /= d.size
+                step *= d.size
+                terms.push(Term { step: step / d.size, digit: d })
+            } else if d.size % need == 0 {
+                digits[last] = Digit { parent: d.parent.clone(), step: d.step * need, size: d.size / need }
+                terms.push(Term { digit: Digit { parent: d.parent, step: d.step, size: need }, step })
+                need = 1
+            } else {
+                // The axes do not line up: go through the number of the element.
+                let flat = index_variable(mut w, linear(mut w, at, from))
+                return split(mut w, flat, to)
+            }
+        }
+        terms.reverse()
+        let text = sum_of(mut w, terms)
+        out[axis] = if terms.len() <= 1 || !text.contains(" ") { text } else { index_variable(mut w, text) }
+    }
+    out
+}

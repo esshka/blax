@@ -7,7 +7,7 @@ priv fn random_body(mut t: std.Tape, mut g: Builder, x: Var, y: Var) -> Var {
         let a = pool[pool.len() - 1]
         let c = pool[t.pick(pool.len())]
         let two = g.scalar(2.0)
-        let next = match t.pick(21) {
+        let next = match t.pick(22) {
             0 => g.add(a, c),
             1 => g.sub(c, a),
             2 => g.mul(a, c),
@@ -29,6 +29,7 @@ priv fn random_body(mut t: std.Tape, mut g: Builder, x: Var, y: Var) -> Var {
             // Windows of the columns that overlap and have padding: the shape is [2, 3, 2].
             18 => g.sum_axes(g.mul(g.windows(a, 1, Window { size: 2, step: 2, pad: 2 }), g.scalar(0.7)), [2]),
             19 => g.mul(c, g.sum_axes(g.windows(a, 0, Window { size: 2, pad: 1 }), [0, 1])),
+            20 => g.mul(c, g.reverse(g.reverse(a, 0), 1)),
             15 => g.sqrt(g.add(two, g.tanh(a))),
             16 => g.sub(c, g.max_axes(g.add(a, g.constant(offsets_table())), [0])),
             // A cycle of three axes is not its own inverse, unlike a swap.

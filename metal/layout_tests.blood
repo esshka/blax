@@ -1,0 +1,114 @@
+namespace blax.metal
+
+/// Sizes that fill whole blocks and sizes that do not, so that tiles read the images directly or through a copy.
+priv fn conv_agrees(mut t: std.Tape) -> bool needs { Sys } fails { blax.Error, Error } {
+    let channels: Vec<u64> = [1, 3, 8, 16]
+    let filters: Vec<u64> = [2, 8, 16, 33, 70]
+    let images: Vec<u64> = [t.uint_span(1, 3), t.uint_span(3, 21), t.uint_span(3, 21), channels[t.pick(4)]]
+    let kernel: Vec<u64> = [t.uint_span(1, 3), t.uint_span(1, 3), images[3], filters[t.pick(5)]]
+    let pad = t.pick(2)
+    let is_relu = t.bool()
+    let images_of = blax.trace { mut g =>
+        let y = g.add(g.conv(g.input(images.clone()), g.input(kernel.clone()), 1, pad), g.input([kernel[3]]))
+        [if is_relu { g.relu(y) } else { y }]
+    }?
+    let loss = blax.trace { mut g =>
+        let y = g.call(images_of, [g.input(images.clone()), g.input(kernel.clone()), g.input([kernel[3]])])
+        [g.sum(g.mul(y[0], y[0]))]
+    }?
+    let inputs: Vec<blax.Tensor> = []
+    for shape in loss.input_shapes() { inputs.push(integers(shape, inputs.len() * 3 + 1)?) }
+    // Not the loss itself: it is too large for exact `f32`.
+    let slope = loss.grad()?
+    on_gpu(images_of, inputs)? == images_of.eval(inputs.clone())? && on_gpu(slope, inputs)? == slope.eval(inputs)?
+}
+
+test "random convolutions and their derivatives are exact on the GPU" {
+    provide { Sys } {
+        verify.property(seed: 10, trials: 60) { mut t => conv_agrees(mut t) ?? false }
+    }
+}
+
+/// Changes the index of a large tensor several times, with arithmetic between some of the steps.
+priv fn random_walk(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
+    let sizes: Vec<u64> = [1, 2, 3, 6, 8, 66, 72]
+    let start: Vec<u64> = [sizes[t.pick(5)], sizes[t.pick(7)], sizes[t.pick(7)]]
+    blax.trace { mut g =>
+        let x = g.input(start.clone())
+        for _ in 0..t.uint_span(1, 6) {
+            let shape = g.shape(x)
+            let rank = shape.len()
+            let axis = t.pick(rank)
+            x = match t.pick(8) {
+                0 => {
+                    let perm = [i for i in 0..rank]
+                    perm.swap(axis, t.pick(rank))
+                    perm.swap(0, t.pick(rank))
+                    g.transpose(x, perm)
+                },
+                1 => {
+                    // Joins two axes.
+                    if rank < 2 || axis + 1 == rank { continue }
+                    let joined = [if i == axis { shape[i] * shape[i + 1] } else { shape[i] } for i in 0..rank if i != axis + 1]
+                    g.reshape(x, joined)
+                },
+                2 => {
+                    // Cuts an axis in two.
+                    let by = t.uint_span(2, 3)
+                    if shape[axis] % by != 0 || rank > 4 { continue }
+                    let cut = shape[0..axis].to_vec()
+                    if t.bool() {
+                        cut.push(by)
+                        cut.push(shape[axis] / by)
+                    } else {
+                        cut.push(shape[axis] / by)
+                        cut.push(by)
+                    }
+                    cut.append_copy(shape[axis + 1..].to_vec())
+                    g.reshape(x, cut)
+                },
+                3 => {
+                    if shape[axis] < 3 || rank > 4 { continue }
+                    g.windows(x, axis, blax.Window { size: 2, step: t.uint_span(1, 2), pad: t.pick(2) })
+                },
+                4 => g.reverse(x, axis),
+                5 => g.add(x, g.reverse(x, axis)),
+                6 => g.sum_axes(g.reshape(x, [shape[0], size_of(shape) / shape[0]]), [t.pick(2)]),
+                _ => g.maximum(g.neg(x), g.scalar(-3.0)),
+            }
+            if size_of(g.shape(x)) > 60_000 { break }
+        }
+        let shape = g.shape(x)
+        if shape.len() < 2 || shape[shape.len() - 1] > 200 { return [x] }
+        // A product with the turned matrix reads the result through its layout.
+        let rank = shape.len()
+        let perm = [i for i in 0..rank]
+        perm.swap(rank - 1, rank - 2)
+        [x, if shape[rank - 2] > 200 { g.matmul(g.transpose(x, perm), x) } else { g.matmul(x, g.transpose(x, perm)) }]
+    }?
+}
+
+priv fn walk_agrees(mut t: std.Tape) -> bool needs { Sys } fails { blax.Error, Error } {
+    let f = random_walk(mut t)?
+    let inputs: Vec<blax.Tensor> = [integers(f.input_shapes()[0], 2)?]
+    on_gpu(f, inputs)? == f.eval(inputs)?
+}
+
+test "random index changes and products after them are exact on the GPU" {
+    provide { Sys } {
+        verify.property(seed: 11, trials: 200) { mut t => walk_agrees(mut t) ?? false }
+    }
+}
+
+test "segments with an uneven number of turns lose nothing" {
+    provide { Sys } {
+        // The derivative for the filters adds over 3 images with 13 lines: 39 turns in 2 segments.
+        let loss = blax.trace { mut g =>
+            let y = g.conv(g.input([3, 13, 16, 16]), g.input([3, 3, 16, 32]), 1, 1)
+            [g.sum(g.mul(y, y))]
+        }?
+        let slope = loss.grad()?
+        let inputs: Vec<blax.Tensor> = [integers([3, 13, 16, 16], 1)?, integers([3, 3, 16, 32], 4)?]
+        assert (on_gpu(slope, inputs)? == slope.eval(inputs.clone())?)
+    }
+}

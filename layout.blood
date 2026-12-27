@@ -1,0 +1,141 @@
+namespace blax
+
+/// `size` steps through the memory, each to a number that is `step` places later.
+@derive(Copy, Eq)
+priv struct Part { size: u64, step: u64 }
+
+/// A node as numbers of the buffer of `base`. The index on an axis is a row-major index over its parts.
+/// An axis of size 1 has no parts.
+priv struct View {
+    base: Var
+    axes: Vec<Vec<Part>>
+}
+
+/// The layout of a node with its own buffer.
+priv fn whole(f: Graph, v: Var) -> View {
+    let shape = f.nodes[v.id].shape
+    let steps = strides(in_memory(shape))
+    View { base: v, axes: [part_list(shape[i], steps[i]) for i in 0..shape.len()] }
+}
+
+priv fn part_list(size: u64, step: u64) -> Vec<Part> { if size == 1 { [] } else { [Part { size, step }] } }
+
+/// Like `whole`, but the turned form of a matrix uses the buffer of that matrix.
+priv fn turned(f: Graph, v: Var) -> View {
+    let .Transpose { perm } = f.nodes[v.id].op else { return whole(f, v) }
+    let from = turned(f, f.nodes[v.id].args[0])
+    View { base: from.base, axes: [from.axes[p].clone() for p in perm] }
+}
+
+/// Looks through index changes. A node without fixed steps gets its own buffer.
+priv fn view_of(f: Graph, v: Var) -> View {
+    let node = f.nodes[v.id]
+    if count(node.shape) == 0 { return whole(f, v) }
+    match node.op {
+        .Broadcast { shape } => {
+            let from = view_of(f, node.args[0])
+            let old = f.nodes[node.args[0].id].shape
+            let lead = shape.len() - old.len()
+            let axes = [if i < lead || old[i - lead] != shape[i] { part_list(shape[i], 0) } else { from.axes[i - lead].clone() } for i in 0..shape.len()]
+            View { base: from.base, axes }
+        },
+        .Transpose { perm } => {
+            let from = view_of(f, node.args[0])
+            View { base: from.base, axes: [from.axes[p].clone() for p in perm] }
+        },
+        .Reshape { shape } => {
+            let from = view_of(f, node.args[0])
+            match regroup(from.axes, shape) {
+                .Some(axes) => View { base: from.base, axes },
+                .None => whole(f, v),
+            }
+        },
+        .Windows { axis, window } => {
+            let from = view_of(f, node.args[0])
+            // Padding is not in the memory.
+            let parts = joined(from.axes[axis])
+            if window.pad > 0 || parts.len() > 1 { return whole(f, v) }
+            let step = if parts.is_empty() { 0 } else { parts[0].step }
+            let axes = from.axes[0..axis].to_vec()
+            axes.push(part_list(node.shape[axis], step * window.step))
+            axes.push(part_list(window.size, step))
+            axes.append_cloned(from.axes[axis + 1..].to_vec())
+            View { base: from.base, axes }
+        },
+        _ => whole(f, v),
+    }
+}
+
+/// Joins neighbour parts that are one longer walk through the memory.
+priv fn joined(parts: Vec<Part>) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for p in parts {
+        let n = out.len()
+        if n > 0 && out[n - 1].step == p.size * p.step {
+            out[n - 1] = Part { size: out[n - 1].size * p.size, step: p.step }
+        } else {
+            out.push(p)
+        }
+    }
+    out
+}
+
+/// The same numbers in the same order with a different shape. `.None` when an axis would need a part of a step.
+priv fn regroup(axes: Vec<Vec<Part>>, shape: Vec<u64>) -> Option<Vec<Vec<Part>>> {
+    let flat: Vec<Part> = []
+    for parts in axes { flat.append_copy(parts) }
+    let left = joined(flat)
+    let out: Vec<Vec<Part>> = [[] for _ in shape]
+    let axis = shape.len()
+    while axis > 0 {
+        axis -= 1
+        let need = shape[axis]
+        let taken: Vec<Part> = []
+        while need > 1 {
+            let last = left.len() - 1
+            let p = left[last]
+            if need % p.size == 0 {
+                taken.push(p)
+                left.truncate(last)
+                need /= p.size
+            } else if p.size % need == 0 {
+                taken.push(Part { size: need, step: p.step })
+                left[last] = Part { size: p.size / need, step: p.step * need }
+                need = 1
+            } else {
+                return .None
+            }
+        }
+        taken.reverse()
+        out[axis] = taken
+    }
+    .Some(out)
+}
+
+/// One walk through two views at the same time.
+@derive(Copy)
+priv struct Pair { size: u64, left: u64, right: u64 }
+
+/// Cuts the parts of the same axis in two views to equal sizes. An empty list stands for a step of 0.
+priv fn paired(left: Vec<Part>, right: Vec<Part>) -> Option<Vec<Pair>> {
+    let size: u64 = 1
+    for p in if left.is_empty() { right } else { left } { size *= p.size }
+    let xs = if left.is_empty() { part_list(size, 0) } else { joined(left) }
+    let ys = if right.is_empty() { part_list(size, 0) } else { joined(right) }
+    let out: Vec<Pair> = []
+    while !xs.is_empty() && !ys.is_empty() {
+        let i = xs.len() - 1
+        let j = ys.len() - 1
+        let x = xs[i]
+        let y = ys[j]
+        let n = std.num.min(x.size, y.size)
+        if x.size % n != 0 || y.size % n != 0 { return .None }
+        out.push(Pair { size: n, left: x.step, right: y.step })
+        xs.truncate(i)
+        ys.truncate(j)
+        if x.size > n { xs.push(Part { size: x.size / n, step: x.step * n }) }
+        if y.size > n { ys.push(Part { size: y.size / n, step: y.step * n }) }
+    }
+    out.reverse()
+    .Some(out)
+}
