@@ -1,0 +1,151 @@
+namespace blax
+
+/// The node that computes a value. Use it only with the builder that returned it.
+@derive(Copy, Eq, Hash, Show)
+pub struct Var { priv id: u64 }
+
+/// Operands must have equal shapes: the `Builder` methods add each `Broadcast`.
+@derive(Eq, Hash, Show)
+pub enum Op {
+    Input { shape: Vec<u64> }
+    Const { value: Tensor }
+    Add
+    Sub
+    Mul
+    Div
+    Neg
+    Exp
+    Log
+    Tanh
+    /// On the last two axes. The axes before them are batch axes.
+    MatMul
+    Transpose { perm: Vec<u64> }
+    Reshape { shape: Vec<u64> }
+    Broadcast { shape: Vec<u64> }
+    /// `axes` must increase.
+    Sum { axes: Vec<u64> }
+}
+
+@derive(Show)
+pub struct Node {
+    pub op: Op
+    pub args: Vec<Var>
+    pub shape: Vec<u64>
+}
+
+/// A pure function as data. The arguments of a node are always before the node.
+@derive(Show)
+pub struct Graph {
+    priv nodes: Vec<Node>
+    priv inputs: Vec<Var>
+    priv outputs: Vec<Var>
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    /// `op` does not accept arguments of these shapes.
+    Shape { op: Op, args: Vec<Vec<u64>> }
+    DataLength { expected: u64, actual: u64 }
+    InputCount { expected: u64, actual: u64 }
+    InputShape { index: u64, expected: Vec<u64>, actual: Vec<u64> }
+    /// `grad` needs exactly one output with the shape `[]`.
+    NotScalar { outputs: Vec<Vec<u64>> }
+    /// `vmap` got the number of an input that does not exist.
+    NoInput { index: u64, inputs: u64 }
+}
+
+/// Keeps the first error, so that calls can nest without `?`. `trace` reports it.
+pub struct Builder {
+    priv nodes: Vec<Node>
+    priv inputs: Vec<Var>
+    priv error: Option<Error>
+}
+
+pub fn trace(build: (mut Builder) -> Vec<Var>) -> Graph fails { Error } {
+    let b = new_builder()
+    let outputs = build(mut b)
+    finish(move b, move outputs)?
+}
+
+pub fn Graph.nodes(f: Graph) -> [Node] { f.nodes }
+
+pub fn Graph.input_shapes(f: Graph) -> Vec<Vec<u64>> { [f.nodes[v.id].shape.clone() for v in f.inputs] }
+
+pub fn check_inputs(expected: Vec<Vec<u64>>, actual: Vec<Tensor>) fails { Error } {
+    if actual.len() != expected.len() {
+        fail Error.InputCount { expected: expected.len(), actual: actual.len() }
+    }
+    for index in 0..expected.len() {
+        if actual[index].shape != expected[index] {
+            fail Error.InputShape { index, expected: expected[index].clone(), actual: actual[index].shape.clone() }
+        }
+    }
+}
+
+priv fn new_builder() -> Builder { Builder { nodes: [], inputs: [], error: .None } }
+
+priv fn finish(move b: Builder, move outputs: Vec<Var>) -> Graph fails { Error } {
+    match move b {
+        Builder { error: .Some(e), .. } => fail e,
+        Builder { nodes, inputs, .. } => Graph { nodes, inputs, outputs },
+    }
+}
+
+/// The only way to add a node: it finds the shape and refuses a bad one.
+priv fn emit(mut b: Builder, move op: Op, move args: Vec<Var>) -> Var {
+    if b.error is .Some(_) { return Var { id: 0 } }
+    let shapes = [b.nodes[a.id].shape.clone() for a in args]
+    let .Some(shape) = infer(op, shapes) else {
+        b.error = .Some(Error.Shape { op, args: shapes })
+        return Var { id: 0 }
+    }
+    b.nodes.push(Node { op, args, shape })
+    Var { id: b.nodes.len() - 1 }
+}
+
+priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
+    match op {
+        .Input { shape } => .Some(shape.clone()),
+        .Const { value } => .Some(value.shape.clone()),
+        .Add | .Sub | .Mul | .Div => if args[0] == args[1] { .Some(args[0].clone()) } else { .None },
+        .Neg | .Exp | .Log | .Tanh => .Some(args[0].clone()),
+        .MatMul => infer_matmul(args[0], args[1]),
+        .Transpose { perm } => {
+            let rank = args[0].len()
+            if perm.len() != rank { return .None }
+            for axis in 0..rank {
+                if !perm.contains(axis) { return .None }
+            }
+            .Some([args[0][p] for p in perm])
+        },
+        .Reshape { shape } => if count(shape) == count(args[0]) { .Some(shape.clone()) } else { .None },
+        .Broadcast { shape } => if broadcasts(args[0], shape) { .Some(shape.clone()) } else { .None },
+        .Sum { axes } => {
+            for i in 0..axes.len() {
+                if axes[i] >= args[0].len() || (i > 0 && axes[i] <= axes[i - 1]) { return .None }
+            }
+            .Some([args[0][axis] for axis in 0..args[0].len() if !axes.contains(axis)])
+        },
+    }
+}
+
+priv fn infer_matmul(a: Vec<u64>, b: Vec<u64>) -> Option<Vec<u64>> {
+    let rank = a.len()
+    if rank < 2 || b.len() != rank { return .None }
+    for axis in 0..rank - 2 {
+        if a[axis] != b[axis] { return .None }
+    }
+    if a[rank - 1] != b[rank - 2] { return .None }
+    let shape = a.clone()
+    shape[rank - 1] = b[rank - 1]
+    .Some(shape)
+}
+
+priv fn broadcasts(from: Vec<u64>, to: Vec<u64>) -> bool {
+    if from.len() > to.len() { return false }
+    let lead = to.len() - from.len()
+    for i in 0..from.len() {
+        if from[i] != 1 && from[i] != to[lead + i] { return false }
+    }
+    true
+}

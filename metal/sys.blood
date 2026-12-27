@@ -1,0 +1,74 @@
+namespace blax.metal
+
+/// An Objective-C object that something else keeps alive.
+@derive(Copy)
+@repr(transparent) priv struct Obj { priv raw: u64 }
+
+/// An object that we must release.
+priv linear struct Owned { obj: Obj }
+
+@derive(Copy)
+@repr(C) priv struct Size { width: u64, height: u64, depth: u64 }
+
+pub extern service Sys {
+    priv fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
+    priv fn string(alloc: Option<Obj>, text: std.ffi.CStr, encoding: u32) -> Option<Obj> = "CFStringCreateWithCString";
+    priv fn copy_in(to: Obj, @ptr from: [f32], bytes: std.ffi.CSize) -> Option<Obj> = "memcpy";
+    priv fn copy_out(@ptr mut to: [f32], from: Obj, bytes: std.ffi.CSize) -> Option<Obj> = "memcpy";
+    priv fn release(o: Obj) = "objc_release";
+    priv fn pool_push() -> Option<Obj> = "objc_autoreleasePoolPush";
+    priv fn pool_pop(pool: Option<Obj>) = "objc_autoreleasePoolPop";
+    @objc("newCommandQueue") priv fn new_queue(device: Obj) -> Option<Obj>;
+    @objc("newLibraryWithSource:options:error:") priv fn new_library(device: Obj, source: Obj, options: Option<Obj>, mut error: Option<Obj>) -> Option<Obj>;
+    @objc("newFunctionWithName:") priv fn new_function(library: Obj, name: Obj) -> Option<Obj>;
+    @objc("newComputePipelineStateWithFunction:error:") priv fn new_pipeline(device: Obj, function: Obj, mut error: Option<Obj>) -> Option<Obj>;
+    @objc("newBufferWithLength:options:") priv fn new_buffer(device: Obj, bytes: u64, options: u64) -> Option<Obj>;
+    @objc("contents") priv fn contents(buffer: Obj) -> Option<Obj>;
+    @objc("maxTotalThreadsPerThreadgroup") priv fn max_group(pipeline: Obj) -> u64;
+    @objc("commandBuffer") priv fn commands(queue: Obj) -> Option<Obj>;
+    @objc("computeCommandEncoder") priv fn encoder(commands: Obj) -> Option<Obj>;
+    @objc("setComputePipelineState:") priv fn set_pipeline(encoder: Obj, pipeline: Obj);
+    @objc("setBuffer:offset:atIndex:") priv fn set_buffer(encoder: Obj, buffer: Obj, offset: u64, index: u64);
+    @objc("dispatchThreads:threadsPerThreadgroup:") priv fn dispatch(encoder: Obj, move grid: Size, move group: Size);
+    @objc("endEncoding") priv fn end(encoder: Obj);
+    @objc("commit") priv fn commit(commands: Obj);
+    @objc("waitUntilCompleted") priv fn wait(commands: Obj);
+    @objc("error") priv fn error_of(commands: Obj) -> Option<Obj>;
+    @objc("localizedDescription") priv fn description(error: Obj) -> Option<Obj>;
+    @objc("UTF8String") priv fn utf8(string: Obj) -> Option<std.ffi.CStr>;
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    NoDevice
+    /// Metal refused the generated source. This is a fault in `to_msl`.
+    Compile { message: str }
+    /// Metal could not make a buffer or another object, usually because memory is full.
+    NoResource { what: str }
+    Run { message: str }
+}
+
+priv fn own(o: Option<Obj>, move what: str) -> Owned fails { Error } {
+    let .Some(obj) = o else { fail Error.NoResource { what } }
+    Owned { obj }
+}
+
+priv fn release(move o: Owned) needs { Sys } {
+    let Owned { obj } = o
+    Sys.release(obj)
+}
+
+priv fn new_string(text: str) -> Owned needs { Sys } fails { Error } {
+    let utf8: u32 = 0x0800_0100
+    let made: Option<Obj> = provide { std.mem.Arena } {
+        try { Sys.string(.None, std.ffi.CStr.from_str(text)?, utf8) } catch { std.Malformed { .. } => .None }
+    }
+    own(made, "string")?
+}
+
+priv fn message_of(error: Option<Obj>) -> str needs { Sys } {
+    let .Some(e) = error else { return "unknown error" }
+    let .Some(d) = Sys.description(e) else { return "unknown error" }
+    let .Some(text) = Sys.utf8(d) else { return "unknown error" }
+    text.to_str() ?? "unknown error"
+}

@@ -1,0 +1,51 @@
+namespace blax
+
+/// One example of a 2-8-1 network with the squared error.
+priv fn xor_loss() -> Graph fails { Error } {
+    trace { mut g =>
+        let w1 = g.input([2, 8])
+        let b1 = g.input([8])
+        let w2 = g.input([8])
+        let x = g.input([2])
+        let y = g.input([])
+        let h = g.tanh(g.add(g.matmul(x, w1), b1))
+        let miss = g.sub(g.matmul(h, w2), y)
+        [g.mul(miss, miss)]
+    }?
+}
+
+/// Takes the parameters and the four examples. Returns the new parameters and the loss.
+priv fn xor_step() -> Graph fails { Error } {
+    let batch = xor_loss()?.vmap(4, [3, 4])?
+    let loss = trace { mut g =>
+        let args: Vec<Var> = [g.input([2, 8]), g.input([8]), g.input([8]), g.input([4, 2]), g.input([4])]
+        [g.sum(g.call(batch, args)[0])]
+    }?
+    let slope = loss.grad()?
+    trace { mut g =>
+        let args: Vec<Var> = [g.input([2, 8]), g.input([8]), g.input([8]), g.input([4, 2]), g.input([4])]
+        let d = g.call(slope, args)
+        let rate = g.scalar(0.1)
+        let out: Vec<Var> = [g.sub(args[i], g.mul(rate, d[i])) for i in 0..3]
+        out.push(g.call(loss, args)[0])
+        out
+    }?.simplify()?
+}
+
+test "a small network learns XOR with trace, vmap, grad and simplify" {
+    let step = xor_step()?
+    let xs = Tensor.new([4, 2], [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?
+    let ys = Tensor.new([4], [0.0, 1.0, 1.0, 0.0])?
+    let w1 = Tensor.new([2, 8], [((i * 7 + 3) % 16).to_f64() / 8.0 - 1.0 for i in 0..16])?
+    let b1 = Tensor.new([8], [((i * 5 + 1) % 8).to_f64() / 4.0 - 1.0 for i in 0..8])?
+    let w2 = Tensor.new([8], [((i * 3 + 2) % 8).to_f64() / 4.0 - 1.0 for i in 0..8])?
+    let loss: f64 = 100.0
+    for _ in 0..500 {
+        let out = step.eval([w1, b1, w2, xs.clone(), ys.clone()])?
+        w1 = out[0].clone()
+        b1 = out[1].clone()
+        w2 = out[2].clone()
+        loss = out[3].data[0]
+    }
+    assert loss < 0.001
+}

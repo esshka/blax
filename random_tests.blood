@@ -1,0 +1,121 @@
+namespace blax
+
+/// A random function of two [2, 3] inputs. It uses each operation in a range where it is smooth.
+priv fn random_body(mut t: std.Tape, mut g: Builder, x: Var, y: Var) -> Var {
+    let pool: Vec<Var> = [x, y]
+    for _ in 0..t.uint_span(1, 8) {
+        let a = pool[pool.len() - 1]
+        let c = pool[t.pick(pool.len())]
+        let two = g.scalar(2.0)
+        let next = match t.pick(13) {
+            0 => g.add(a, c),
+            1 => g.sub(c, a),
+            2 => g.mul(a, c),
+            3 => g.div(a, g.add(two, g.tanh(c))),
+            4 => g.neg(a),
+            5 => g.exp(g.tanh(a)),
+            6 => g.log(g.add(two, g.tanh(a))),
+            7 => g.matmul(g.matmul(a, g.transpose(c, [1, 0])), c),
+            8 => g.transpose(g.reshape(a, [3, 2]), [1, 0]),
+            9 => g.mul(c, g.sum_axes(a, [0])),
+            10 => g.sub(c, g.reshape(g.sum_axes(a, [1]), [2, 1])),
+            11 => g.add(c, g.sum(a)),
+            // A cycle of three axes is not its own inverse, unlike a swap.
+            _ => g.reshape(g.transpose(g.transpose(g.reshape(a, [1, 2, 3]), [1, 2, 0]), [2, 1, 0]), [2, 3]),
+        }
+        // Keeps the values small, so that the numeric derivative stays exact enough.
+        pool.push(g.tanh(next))
+    }
+    pool[pool.len() - 1]
+}
+
+priv fn random_tensor(mut t: std.Tape, move shape: Vec<u64>) -> Tensor {
+    let data = [t.int_span(-1000, 1000).to_f64() / 1000.0 for _ in 0..count(shape)]
+    Tensor { shape, data }
+}
+
+priv fn random_loss(mut t: std.Tape) -> Graph fails { Error } {
+    trace { mut g =>
+        let x = g.input([2, 3])
+        let y = g.input([2, 3])
+        [g.sum(random_body(mut t, mut g, x, y))]
+    }?
+}
+
+priv fn close(a: Tensor, b: Tensor, tolerance: f64) -> bool {
+    if a.shape != b.shape { return false }
+    for i in 0..a.data.len() {
+        // `!(<=)` also refuses NaN.
+        if !((a.data[i] - b.data[i]).abs() <= tolerance) { return false }
+    }
+    true
+}
+
+priv fn numeric_grad(f: Graph, inputs: Vec<Tensor>, which: u64) -> Tensor fails { Error } {
+    let step: f64 = 0.00001
+    let out = inputs[which].clone()
+    for i in 0..out.data.len() {
+        let up = inputs.clone()
+        let down = inputs.clone()
+        up[which].data[i] += step
+        down[which].data[i] -= step
+        out.data[i] = (f.eval(up)?[0].data[0] - f.eval(down)?[0].data[0]) / (2.0 * step)
+    }
+    out
+}
+
+priv fn grad_agrees(mut t: std.Tape) -> bool fails { Error } {
+    let f = random_loss(mut t)?
+    let inputs: Vec<Tensor> = [random_tensor(mut t, [2, 3]), random_tensor(mut t, [2, 3])]
+    let exact = f.grad()?.eval(inputs.clone())?
+    close(exact[0], numeric_grad(f, inputs, 0)?, 0.00001) && close(exact[1], numeric_grad(f, inputs, 1)?, 0.00001)
+}
+
+test "grad agrees with numeric derivatives on random graphs" {
+    verify.property(seed: 1, trials: 300) { mut t => grad_agrees(mut t) ?? false }
+}
+
+/// Batched inputs hold three examples one after the other.
+priv fn example(t: Tensor, i: u64) -> Tensor {
+    Tensor { shape: [2, 3], data: t.data[i * 6..(i + 1) * 6].to_vec() }
+}
+
+priv fn vmap_agrees(f: Graph, move x: Tensor, move y: Tensor, batched: Vec<u64>) -> bool fails { Error } {
+    let all = f.vmap(3, batched)?.eval([x.clone(), y.clone()])?
+    for i in 0..3 {
+        let xi = if batched.contains(0) { example(x, i) } else { x.clone() }
+        let yi = if batched.contains(1) { example(y, i) } else { y.clone() }
+        let one = f.eval([xi, yi])?
+        for k in 0..one.len() {
+            let size = one[k].data.len()
+            let part = Tensor { shape: one[k].shape.clone(), data: all[k].data[i * size..(i + 1) * size].to_vec() }
+            if !close(part, one[k], 0.000000000001) { return false }
+        }
+    }
+    true
+}
+
+priv fn vmap_grad_agrees(mut t: std.Tape) -> bool fails { Error } {
+    // The gradient graph also covers the operations that only `grad` adds.
+    let f = random_loss(mut t)?.grad()?
+    let x = random_tensor(mut t, [2, 3])
+    let y = random_tensor(mut t, [2, 3])
+    let xs = random_tensor(mut t, [3, 2, 3])
+    let ys = random_tensor(mut t, [3, 2, 3])
+    vmap_agrees(f, xs.clone(), ys.clone(), [0, 1])? && vmap_agrees(f, xs, y.clone(), [0])? && vmap_agrees(f, x.clone(), ys, [1])? && vmap_agrees(f, x, y, [])?
+}
+
+test "vmap agrees with a loop on random gradient graphs" {
+    verify.property(seed: 2, trials: 300) { mut t => vmap_grad_agrees(mut t) ?? false }
+}
+
+priv fn simplify_agrees(mut t: std.Tape) -> bool fails { Error } {
+    let f = random_loss(mut t)?.grad()?
+    let s = f.simplify()?
+    let inputs: Vec<Tensor> = [random_tensor(mut t, [2, 3]), random_tensor(mut t, [2, 3])]
+    s.nodes.len() < f.nodes.len() && s.eval(inputs.clone())? == f.eval(inputs)?
+}
+
+test "simplify keeps each value and removes nodes on random gradient graphs" {
+    verify.property(seed: 3, trials: 300) { mut t => simplify_agrees(mut t) ?? false }
+}

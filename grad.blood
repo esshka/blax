@@ -1,0 +1,93 @@
+namespace blax
+
+/// A graph with the same inputs. Output `i` is the derivative of `f` for input `i`.
+pub fn Graph.grad(f: Graph) -> Graph fails { Error } {
+    if f.outputs.len() != 1 || !f.nodes[f.outputs[0].id].shape.is_empty() {
+        fail Error.NotScalar { outputs: [f.nodes[v.id].shape.clone() for v in f.outputs] }
+    }
+    let b = Builder { nodes: f.nodes.clone(), inputs: f.inputs.clone(), error: .None }
+    let grads: Vec<Option<Var>> = Vec.filled(f.nodes.len(), .None)
+    grads[f.outputs[0].id] = .Some(b.scalar(1.0))
+    let i = f.nodes.len()
+    while i > 0 {
+        i -= 1
+        let .Some(ct) = grads[i] else { continue }
+        let node = f.nodes[i]
+        let parts = pull_back(mut b, node, Var { id: i }, ct)
+        for k in 0..parts.len() {
+            let arg = node.args[k].id
+            grads[arg] = .Some(match grads[arg] {
+                .Some(sum) => b.add(sum, parts[k]),
+                .None => parts[k],
+            })
+        }
+    }
+    let outputs: Vec<Var> = []
+    for v in f.inputs {
+        let g = grads[v.id] ?? zeros(mut b, f.nodes[v.id].shape)
+        outputs.push(g)
+    }
+    finish(move b, move outputs)?
+}
+
+priv fn zeros(mut b: Builder, shape: Vec<u64>) -> Var {
+    let zero = b.scalar(0.0)
+    b.broadcast(zero, shape.clone())
+}
+
+/// The derivative rule of each operation: from the derivative `ct` of the node to that of each argument.
+priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
+    match node.op {
+        .Input { .. } | .Const { .. } => [],
+        .Add => [ct, ct],
+        .Sub => [ct, b.neg(ct)],
+        .Mul => [b.mul(ct, node.args[1]), b.mul(ct, node.args[0])],
+        .Div => {
+            let dx = b.div(ct, node.args[1])
+            [dx, b.neg(b.mul(dx, out))]
+        },
+        .Neg => [b.neg(ct)],
+        .Exp => [b.mul(ct, out)],
+        .Log => [b.div(ct, node.args[0])],
+        .Tanh => {
+            let one = b.scalar(1.0)
+            [b.mul(ct, b.sub(one, b.mul(out, out)))]
+        },
+        .MatMul => {
+            let xt = flip(mut b, node.args[0])
+            let yt = flip(mut b, node.args[1])
+            [b.matmul(ct, yt), b.matmul(xt, ct)]
+        },
+        .Transpose { perm } => {
+            let back: Vec<u64> = Vec.filled(perm.len(), 0)
+            for i in 0..perm.len() { back[perm[i]] = i }
+            [b.transpose(ct, back)]
+        },
+        .Reshape { .. } => {
+            let from = b.shape(node.args[0])
+            [b.reshape(ct, from)]
+        },
+        .Broadcast { shape } => {
+            let from = b.shape(node.args[0])
+            let lead = shape.len() - from.len()
+            let axes = [i for i in 0..shape.len() if i < lead || (from[i - lead] == 1 && shape[i] != 1)]
+            let summed = b.sum_axes(ct, axes)
+            [b.reshape(summed, from)]
+        },
+        .Sum { axes } => {
+            let from = b.shape(node.args[0])
+            let kept = from.clone()
+            for axis in axes { kept[axis] = 1 }
+            let tall = b.reshape(ct, kept)
+            [b.broadcast(tall, from)]
+        },
+    }
+}
+
+/// Swaps the last two axes.
+priv fn flip(mut b: Builder, x: Var) -> Var {
+    let rank = b.shape(x).len()
+    let perm = [axis for axis in 0..rank]
+    perm.swap(rank - 1, rank - 2)
+    b.transpose(x, perm)
+}

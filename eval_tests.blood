@@ -1,0 +1,51 @@
+namespace blax
+
+test "the first sketch: sum(tanh(x @ w))" {
+    let hidden: u64 = 2
+    let f = trace { mut g =>
+        let x = g.input([3])
+        let w = g.input([3, hidden])
+        let h = g.matmul(x, w)
+        [g.sum(g.tanh(h))]
+    }?
+    let x = Tensor.new([3], [1.0, 2.0, 3.0])?
+    let w = Tensor.new([3, 2], [0.1, -0.1, 0.2, 0.0, 0.0, 0.3])?
+    let h0: f64 = 0.5
+    let h1: f64 = 0.8
+    let y = f.eval([x, w])?
+    assert y[0].shape.is_empty()
+    assert (y[0].data[0] - (h0.tanh() + h1.tanh())).abs() < 1e-12
+}
+
+test "transpose, broadcast and sum on known numbers" {
+    let f = trace { mut g =>
+        let x = g.input([2, 3])
+        [g.transpose(x, [1, 0]), g.sum_axes(x, [0]), g.sum_axes(x, [1]), g.add(x, g.input([2, 1]))]
+    }?
+    let y = f.eval([Tensor.new([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?, Tensor.new([2, 1], [10.0, 20.0])?])?
+    assert y[0] == Tensor.new([3, 2], [1.0, 4.0, 2.0, 5.0, 3.0, 6.0])?
+    assert y[1] == Tensor.new([3], [5.0, 7.0, 9.0])?
+    assert y[2] == Tensor.new([2], [6.0, 15.0])?
+    assert y[3] == Tensor.new([2, 3], [11.0, 12.0, 13.0, 24.0, 25.0, 26.0])?
+}
+
+test "matmul with a batch axis" {
+    let f = trace { mut g => [g.matmul(g.input([2, 1, 2]), g.input([2, 2, 1]))] }?
+    let y = f.eval([Tensor.new([2, 1, 2], [1.0, 2.0, 3.0, 4.0])?, Tensor.new([2, 2, 1], [5.0, 6.0, 7.0, 8.0])?])?
+    assert y[0] == Tensor.new([2, 1, 1], [17.0, 53.0])?
+}
+
+test "trace reports the first bad shape" {
+    let r = try trace { mut g =>
+        let bad = g.matmul(g.input([2, 3]), g.input([2, 3]))
+        [g.sum(g.add(bad, g.input([7])))]
+    }
+    assert r.err() == .Some(.Shape { op: .MatMul, args: [[2, 3], [2, 3]] })
+}
+
+test "eval refuses a wrong input" {
+    let f = trace { mut g => [g.neg(g.input([2]))] }?
+    assert (try f.eval([])).err() == .Some(.InputCount { expected: 1, actual: 0 })
+    assert (try f.eval([Tensor.scalar(1.0)])).err() == .Some(.InputShape { index: 0, expected: [2], actual: [] })
+    assert (try Tensor.new([2], [1.0])).err() == .Some(.DataLength { expected: 2, actual: 1 })
+}

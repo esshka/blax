@@ -1,0 +1,131 @@
+namespace blax.metal
+
+/// A compiled graph. Finish with `close`.
+pub linear struct Program {
+    priv device: Owned
+    priv queue: Owned
+    priv pipelines: Vec<Obj>
+    priv shader: blax.Shader
+}
+
+/// Compile once, then `run` many times. The GPU calculates in `f32`.
+pub fn compile(f: blax.Graph) -> Program needs { Sys } fails { blax.Error, Error } {
+    let shader = f.to_msl()?
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    let .Some(found) = Sys.device() else { fail Error.NoDevice }
+    let device = Owned { obj: found }
+    errdefer release(move device)
+    let queue = own(Sys.new_queue(device.obj), "queue")?
+    errdefer release(move queue)
+    let pipelines = build_all(device.obj, shader)?
+    Program { device, queue, pipelines, shader }
+}
+
+pub fn Program.close(move p: Program) needs { Sys } {
+    let Program { device, queue, pipelines, .. } = p
+    release_all(pipelines)
+    release(move queue)
+    release(move device)
+}
+
+priv fn release_all(objects: Vec<Obj>) needs { Sys } {
+    for o in objects { Sys.release(o) }
+}
+
+priv fn build_all(device: Obj, shader: blax.Shader) -> Vec<Obj> needs { Sys } fails { Error } {
+    let source = new_string(shader.source)?
+    defer release(move source)
+    let error: Option<Obj> = .None
+    let .Some(made) = Sys.new_library(device, source.obj, .None, mut error) else {
+        fail Error.Compile { message: message_of(error) }
+    }
+    let library = Owned { obj: made }
+    defer release(move library)
+    let pipelines: Vec<Obj> = []
+    errdefer release_all(pipelines)
+    for kernel in shader.kernels {
+        // An empty kernel has no source.
+        if kernel.size == 0 { continue }
+        pipelines.push(build(device, library.obj, kernel.name)?)
+    }
+    pipelines
+}
+
+priv fn build(device: Obj, library: Obj, name: str) -> Obj needs { Sys } fails { Error } {
+    let text = new_string(name)?
+    defer release(move text)
+    let function = own(Sys.new_function(library, text.obj), "function")?
+    defer release(move function)
+    let error: Option<Obj> = .None
+    let .Some(pipeline) = Sys.new_pipeline(device, function.obj, mut error) else {
+        fail Error.Compile { message: message_of(error) }
+    }
+    pipeline
+}
+
+// ponytail: copies all data in and out on each run, keep the buffers on the GPU when a training loop needs it
+pub fn Program.run(p: Program, inputs: Vec<blax.Tensor>) -> Vec<blax.Tensor> needs { Sys } fails { blax.Error, Error } {
+    blax.check_inputs(p.shader.inputs, inputs)?
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    let buffers: Vec<Obj> = []
+    defer release_all(buffers)
+    for t in inputs {
+        let buffer = new_buffer(p.device.obj, t.data().len())?
+        buffers.push(buffer)
+        let values: Vec<f32> = [x.to_f32() for x in t.data()]
+        let _ = Sys.copy_in(address(buffer)?, values, std.ffi.CSize.from_u64(values.len() * 4))
+    }
+    let .Some(commands) = Sys.commands(p.queue.obj) else { fail Error.NoResource { what: "command buffer" } }
+    let .Some(encoder) = Sys.encoder(commands) else { fail Error.NoResource { what: "encoder" } }
+    let failed = try encode(p, encoder, mut buffers)
+    // Metal traps when an encoder goes away before its end.
+    Sys.end(encoder)
+    failed?
+    Sys.commit(commands)
+    Sys.wait(commands)
+    if Sys.error_of(commands) is .Some(e) { fail Error.Run { message: message_of(.Some(e)) } }
+    let outputs: Vec<blax.Tensor> = []
+    for output in p.shader.outputs {
+        let size = size_of(output.shape)
+        let values: Vec<f32> = Vec.filled(size, 0.0)
+        let from = address(buffers[output.buffer])?
+        let _ = Sys.copy_out(mut values, from, std.ffi.CSize.from_u64(size * 4))
+        outputs.push(blax.Tensor.new(output.shape.clone(), [x.to_f64() for x in values])?)
+    }
+    outputs
+}
+
+/// Adds one output buffer for each kernel after the input buffers.
+priv fn encode(p: Program, encoder: Obj, mut buffers: Vec<Obj>) needs { Sys } fails { Error } {
+    let next: u64 = 0
+    for kernel in p.shader.kernels {
+        let out = new_buffer(p.device.obj, kernel.size)?
+        buffers.push(out)
+        if kernel.size == 0 { continue }
+        let pipeline = p.pipelines[next]
+        next += 1
+        Sys.set_pipeline(encoder, pipeline)
+        Sys.set_buffer(encoder, out, 0, 0)
+        for i in 0..kernel.reads.len() { Sys.set_buffer(encoder, buffers[kernel.reads[i]], 0, i + 1) }
+        Sys.dispatch(encoder, Size { width: kernel.size, height: 1, depth: 1 }, Size { width: Sys.max_group(pipeline), height: 1, depth: 1 })
+    }
+}
+
+priv fn new_buffer(device: Obj, items: u64) -> Obj needs { Sys } fails { Error } {
+    // Metal refuses a buffer of zero bytes.
+    let .Some(buffer) = Sys.new_buffer(device, std.num.max(items, 1) * 4, 0) else { fail Error.NoResource { what: "buffer" } }
+    buffer
+}
+
+priv fn address(buffer: Obj) -> Obj needs { Sys } fails { Error } {
+    let .Some(at) = Sys.contents(buffer) else { fail Error.NoResource { what: "buffer memory" } }
+    at
+}
+
+priv fn size_of(shape: Vec<u64>) -> u64 {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    n
+}

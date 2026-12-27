@@ -1,0 +1,69 @@
+namespace blax
+
+/// Runs `f` on `size` examples in one graph. Each input in `batched` gets a new first axis, and so does each output.
+pub fn Graph.vmap(f: Graph, size: u64, batched: Vec<u64>) -> Graph fails { Error } {
+    for index in batched {
+        if index >= f.inputs.len() { fail Error.NoInput { index, inputs: f.inputs.len() } }
+    }
+    let b = new_builder()
+    let vars: Vec<Var> = []
+    // Whether the new value has the batch axis.
+    let wide: Vec<bool> = []
+    for node in f.nodes {
+        if node.op is .Input { shape } {
+            let is_wide = batched.contains(b.inputs.len())
+            vars.push(b.input(if is_wide { prepend(size, shape) } else { shape.clone() }))
+            wide.push(is_wide)
+            continue
+        }
+        let is_wide = node.args.any { a => wide[a.id] }
+        let args = [vars[a.id] for a in node.args]
+        if is_wide {
+            for k in 0..args.len() {
+                if !wide[node.args[k].id] { args[k] = widen(mut b, args[k], size) }
+            }
+            vars.push(emit_wide(mut b, node.op, args, size))
+        } else {
+            vars.push(emit(mut b, node.op.clone(), args))
+        }
+        wide.push(is_wide)
+    }
+    let outputs: Vec<Var> = []
+    for v in f.outputs {
+        let out = if wide[v.id] { vars[v.id] } else { widen(mut b, vars[v.id], size) }
+        outputs.push(out)
+    }
+    finish(move b, move outputs)?
+}
+
+priv fn prepend(first: u64, rest: Vec<u64>) -> Vec<u64> {
+    let out = [first]
+    out.append_copy(rest)
+    out
+}
+
+priv fn widen(mut b: Builder, x: Var, size: u64) -> Var {
+    let shape = prepend(size, b.shape(x))
+    b.broadcast(x, shape)
+}
+
+/// The batching rule of each operation. All `args` have the batch axis.
+priv fn emit_wide(mut b: Builder, op: Op, args: Vec<Var>, size: u64) -> Var {
+    match op {
+        // ponytail: `matmul` copies a shared matrix for each example, merge the batch axis into the rows if it gets slow
+        .Input { .. } | .Const { .. } | .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .MatMul => {
+            emit(mut b, op.clone(), args.clone())
+        },
+        .Transpose { perm } => b.transpose(args[0], prepend(0, [p + 1 for p in perm])),
+        .Reshape { shape } => b.reshape(args[0], prepend(size, shape)),
+        .Broadcast { shape } => {
+            // The batch axis must stay first, so the axes that `shape` adds go after it.
+            let from = b.shape(args[0])
+            let aligned = prepend(size, Vec.filled(shape.len() + 1 - from.len(), 1))
+            aligned.append_copy(from[1..].to_vec())
+            let x = b.reshape(args[0], aligned)
+            b.broadcast(x, prepend(size, shape))
+        },
+        .Sum { axes } => b.sum_axes(args[0], [axis + 1 for axis in axes]),
+    }
+}

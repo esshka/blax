@@ -1,0 +1,114 @@
+namespace blax
+
+/// `0.0 == -0.0`, but `1 / x` tells them apart: `bits` keeps such constants separate.
+@derive(Eq, Hash)
+priv struct Key {
+    op: Op
+    args: Vec<Var>
+    bits: Vec<u64>
+}
+
+/// The same function with fewer nodes. All inputs stay, also the ones without use.
+pub fn Graph.simplify(f: Graph) -> Graph fails { Error } {
+    let b = new_builder()
+    let seen: Map<Key, Var> = Map.new()
+    let vars: Vec<Var> = []
+    for node in f.nodes {
+        if node.op is .Input { shape } {
+            vars.push(b.input(shape.clone()))
+        } else {
+            vars.push(reduce(mut b, mut seen, node.op.clone(), [vars[a.id] for a in node.args]))
+        }
+    }
+    let outputs = [vars[v.id] for v in f.outputs]
+    prune(finish(move b, outputs)?)?
+}
+
+/// Finds an existing value for `op`, or adds the simplest node that computes it.
+priv fn reduce(mut b: Builder, mut seen: Map<Key, Var>, move op: Op, move args: Vec<Var>) -> Var {
+    match op {
+        .Mul => {
+            if is_one(b, args[1]) { return args[0] }
+            if is_one(b, args[0]) { return args[1] }
+        },
+        .Div => {
+            if is_one(b, args[1]) { return args[0] }
+        },
+        .Neg => {
+            if b.nodes[args[0].id].op is .Neg { return b.nodes[args[0].id].args[0] }
+        },
+        .Transpose { perm } => {
+            if b.nodes[args[0].id].op is .Transpose { perm: inner } {
+                let both = [inner[p] for p in perm]
+                let from = b.nodes[args[0].id].args.clone()
+                return reduce(mut b, mut seen, .Transpose { perm: both }, from)
+            }
+            if perm == [axis for axis in 0..perm.len()] { return args[0] }
+        },
+        .Reshape { shape } => {
+            if b.nodes[args[0].id].op is .Reshape { .. } {
+                let from = b.nodes[args[0].id].args.clone()
+                return reduce(mut b, mut seen, .Reshape { shape: shape.clone() }, from)
+            }
+            if b.shape(args[0]) == shape { return args[0] }
+        },
+        .Input { .. } | .Const { .. } | .Add | .Sub | .Exp | .Log | .Tanh | .MatMul | .Broadcast { .. } | .Sum { .. } => {},
+    }
+    if fold(b, op, args) is .Some(value) { return reduce(mut b, mut seen, .Const { value: value.clone() }, []) }
+    let bits: Vec<u64> = match op {
+        .Const { value } => [x.to_bits() for x in value.data],
+        _ => [],
+    }
+    let key = Key { op: op.clone(), args: args.clone(), bits }
+    if seen.lookup(key) is .Some(v) { return v }
+    let v = emit(mut b, op, args)
+    seen.insert(key, v)
+    v
+}
+
+/// The value of `op` when all its arguments are constants. A `Broadcast` stays, because its result is larger.
+priv fn fold(b: Builder, op: Op, args: Vec<Var>) -> Option<Tensor> {
+    if args.is_empty() || op is .Broadcast { .. } { return .None }
+    let known: Vec<Tensor> = []
+    for a in args {
+        let .Const { value } = b.nodes[a.id].op else { return .None }
+        known.push(value.clone())
+    }
+    let shape = infer(op, [t.shape.clone() for t in known])?
+    .Some(compute(Node { op: op.clone(), args: [], shape }) { k => known[k] })
+}
+
+priv fn is_one(b: Builder, v: Var) -> bool {
+    match b.nodes[v.id].op {
+        .Const { value } => value.data.all { x => x == 1.0 },
+        .Broadcast { .. } => is_one(b, b.nodes[v.id].args[0]),
+        _ => false,
+    }
+}
+
+/// Removes the nodes that no output uses.
+priv fn prune(f: Graph) -> Graph fails { Error } {
+    let live: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    for v in f.outputs { live[v.id] = true }
+    let i = f.nodes.len()
+    while i > 0 {
+        i -= 1
+        if live[i] {
+            for a in f.nodes[i].args { live[a.id] = true }
+        }
+    }
+    let b = new_builder()
+    let vars: Vec<Var> = []
+    for n in 0..f.nodes.len() {
+        let node = f.nodes[n]
+        if node.op is .Input { shape } {
+            vars.push(b.input(shape.clone()))
+        } else if live[n] {
+            vars.push(emit(mut b, node.op.clone(), [vars[a.id] for a in node.args]))
+        } else {
+            // Nothing reads this place.
+            vars.push(Var { id: 0 })
+        }
+    }
+    finish(move b, [vars[v.id] for v in f.outputs])?
+}

@@ -1,0 +1,95 @@
+namespace blax
+
+/// Runs the graph on the CPU.
+// ponytail: keeps each value to the end, free it after its last use if memory gets tight
+pub fn Graph.eval(f: Graph, move inputs: Vec<Tensor>) -> Vec<Tensor> fails { Error } {
+    check_inputs(f.input_shapes(), inputs)?
+    let values: Vec<Tensor> = Vec.with_capacity(f.nodes.len())
+    let next: u64 = 0
+    for node in f.nodes {
+        if node.op is .Input { .. } {
+            values.push(std.mem.replace(mut inputs[next], Tensor.scalar(0.0)))
+            next += 1
+        } else {
+            values.push(compute(node) { k => values[node.args[k].id] })
+        }
+    }
+    [values[v.id].clone() for v in f.outputs]
+}
+
+/// `arg(k)` lends the value of argument `k`. The shapes are already checked by `infer`.
+priv fn compute(node: Node, arg: u64 -> view Tensor from { arg }) -> Tensor {
+    let shape = node.shape.clone()
+    let data: Vec<f64> = match node.op {
+        // `eval` and `simplify` supply the inputs.
+        .Input { .. } => [],
+        .Const { value } => value.data.clone(),
+        .Add => zip(arg(0), arg(1)) { x, y => x + y },
+        .Sub => zip(arg(0), arg(1)) { x, y => x - y },
+        .Mul => zip(arg(0), arg(1)) { x, y => x * y },
+        .Div => zip(arg(0), arg(1)) { x, y => x / y },
+        .Neg => [-x for x in arg(0).data],
+        .Exp => [x.exp() for x in arg(0).data],
+        .Log => [x.ln() for x in arg(0).data],
+        .Tanh => [x.tanh() for x in arg(0).data],
+        .MatMul => matmul(arg(0), arg(1)),
+        .Transpose { perm } => {
+            let steps = strides(arg(0).shape)
+            [arg(0).data[o] for o in offsets(shape, [steps[p] for p in perm])]
+        },
+        .Reshape { .. } => arg(0).data.clone(),
+        .Broadcast { .. } => {
+            let from = arg(0).shape.clone()
+            let steps = strides(from)
+            let lead = shape.len() - from.len()
+            let wide: Vec<u64> = Vec.filled(shape.len(), 0)
+            for i in 0..from.len() {
+                if from[i] != 1 { wide[lead + i] = steps[i] }
+            }
+            [arg(0).data[o] for o in offsets(shape, wide)]
+        },
+        .Sum { axes } => {
+            let steps = strides(shape)
+            let from = arg(0).shape.clone()
+            let kept: Vec<u64> = []
+            let next: u64 = 0
+            for axis in 0..from.len() {
+                if axes.contains(axis) {
+                    kept.push(0)
+                } else {
+                    kept.push(steps[next])
+                    next += 1
+                }
+            }
+            let out: Vec<f64> = Vec.filled(count(shape), 0.0)
+            let to = offsets(from, kept)
+            for i in 0..to.len() { out[to[i]] += arg(0).data[i] }
+            out
+        },
+    }
+    Tensor { shape, data }
+}
+
+priv fn zip(a: Tensor, b: Tensor, f: (f64, f64) -> f64) -> Vec<f64> { [f(a.data[i], b.data[i]) for i in 0..a.data.len()] }
+
+// ponytail: three plain loops, use `blas.Blas.dgemm` for large matrices
+priv fn matmul(a: Tensor, b: Tensor) -> Vec<f64> {
+    let rank = a.shape.len()
+    let rows = a.shape[rank - 2]
+    let inner = a.shape[rank - 1]
+    let cols = b.shape[rank - 1]
+    let batches: u64 = 1
+    for axis in 0..rank - 2 { batches *= a.shape[axis] }
+    let out: Vec<f64> = Vec.filled(batches * rows * cols, 0.0)
+    for n in 0..batches {
+        for i in 0..rows {
+            for k in 0..inner {
+                let x = a.data[(n * rows + i) * inner + k]
+                for j in 0..cols {
+                    out[(n * rows + i) * cols + j] += x * b.data[(n * inner + k) * cols + j]
+                }
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,26 @@
+namespace blax
+
+test "grad of grad: the second derivative of x³ is 6x" {
+    let cube = trace { mut g =>
+        let x = g.input([])
+        [g.mul(x, g.mul(x, x))]
+    }?
+    assert cube.grad()?.eval([Tensor.scalar(2.0)])? == [Tensor.scalar(12.0)]
+    assert cube.grad()?.grad()?.eval([Tensor.scalar(2.0)])? == [Tensor.scalar(12.0)]
+    assert cube.grad()?.grad()?.grad()?.eval([Tensor.scalar(2.0)])? == [Tensor.scalar(6.0)]
+}
+
+test "an input that has no effect has a zero derivative" {
+    let f = trace { mut g =>
+        let x = g.input([2])
+        let _ = g.input([3])
+        [g.sum(x)]
+    }?
+    let d = f.grad()?.eval([Tensor.new([2], [1.0, 2.0])?, Tensor.new([3], [1.0, 2.0, 3.0])?])?
+    assert d == [Tensor.new([2], [1.0, 1.0])?, Tensor.new([3], [0.0, 0.0, 0.0])?]
+}
+
+test "grad needs one scalar output" {
+    let f = trace { mut g => [g.input([2])] }?
+    assert (try f.grad()).err() == .Some(.NotScalar { outputs: [[2]] })
+}

@@ -1,0 +1,52 @@
+namespace blax.metal
+
+priv fn xor_inputs(mut g: blax.Builder) -> Vec<blax.Var> {
+    [g.input([2, 8]), g.input([8]), g.input([8]), g.input([4, 2]), g.input([4])]
+}
+
+/// One step for all four examples: the new parameters, then the loss.
+priv fn xor_step() -> blax.Graph fails { blax.Error } {
+    let one = blax.trace { mut g =>
+        let w1 = g.input([2, 8])
+        let b1 = g.input([8])
+        let w2 = g.input([8])
+        let h = g.tanh(g.add(g.matmul(g.input([2]), w1), b1))
+        let miss = g.sub(g.matmul(h, w2), g.input([]))
+        [g.mul(miss, miss)]
+    }?
+    let batch = one.vmap(4, [3, 4])?
+    let loss = blax.trace { mut g =>
+        let args = xor_inputs(mut g)
+        [g.sum(g.call(batch, args)[0])]
+    }?
+    let slope = loss.grad()?
+    blax.trace { mut g =>
+        let args = xor_inputs(mut g)
+        let d = g.call(slope, args)
+        let rate = g.scalar(0.1)
+        let out: Vec<blax.Var> = [g.sub(args[i], g.mul(rate, d[i])) for i in 0..3]
+        out.push(g.call(loss, args)[0])
+        out
+    }?.simplify()?
+}
+
+test "a network learns XOR on the GPU" {
+    provide { Sys } {
+        let step = compile(xor_step()?)?
+        defer Program.close(move step)
+        let state: Vec<blax.Tensor> = [
+            blax.Tensor.new([2, 8], [((i * 7 + 3) % 16).to_f64() / 8.0 - 1.0 for i in 0..16])?,
+            blax.Tensor.new([8], [((i * 5 + 1) % 8).to_f64() / 4.0 - 1.0 for i in 0..8])?,
+            blax.Tensor.new([8], [((i * 3 + 2) % 8).to_f64() / 4.0 - 1.0 for i in 0..8])?,
+            blax.Tensor.new([4, 2], [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0])?,
+            blax.Tensor.new([4], [0.0, 1.0, 1.0, 0.0])?,
+        ]
+        let loss: f64 = 100.0
+        for _ in 0..500 {
+            let out = step.run(state)?
+            for i in 0..3 { state[i] = out[i].clone() }
+            loss = out[3].data()[0]
+        }
+        assert loss < 0.001
+    }
+}

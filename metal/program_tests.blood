@@ -1,0 +1,153 @@
+namespace blax.metal
+
+/// Compiles, runs once and closes.
+priv fn on_gpu(f: blax.Graph, inputs: Vec<blax.Tensor>) -> Vec<blax.Tensor> needs { Sys } fails { blax.Error, Error } {
+    let p = compile(f)?
+    defer Program.close(move p)
+    p.run(inputs)?
+}
+
+/// `exact` has `f64` numbers. Rounding turns those that `f32` cannot hold into infinity, as on the GPU.
+priv fn close_to(a: blax.Tensor, exact: blax.Tensor) -> bool {
+    if !a.shape().eq(exact.shape()) { return false }
+    for i in 0..a.data().len() {
+        let x = a.data()[i]
+        let y = exact.data()[i].to_f32().to_f64()
+        if x == y || (x.is_nan() && y.is_nan()) { continue }
+        // `!(<=)` also refuses NaN on one side only.
+        if !((x - y).abs() <= 0.0001 * (1.0 + y.abs())) { return false }
+    }
+    true
+}
+
+priv fn agrees(f: blax.Graph, inputs: Vec<blax.Tensor>) -> bool needs { Sys } fails { blax.Error, Error } {
+    let gpu = on_gpu(f, inputs)?
+    let cpu = f.eval(inputs.clone())?
+    for i in 0..cpu.len() {
+        if !close_to(gpu[i], cpu[i]) { return false }
+    }
+    gpu.len() == cpu.len()
+}
+
+priv fn random_tensor(mut t: std.Tape, move shape: Vec<u64>) -> blax.Tensor fails { blax.Error } {
+    let data = [t.int_span(-1000, 1000).to_f64() / 1000.0 for _ in 0..size_of(shape)]
+    blax.Tensor.new(shape, data)?
+}
+
+/// A random sum of a function of two [2, 3] inputs.
+priv fn random_loss(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
+    let table = random_tensor(mut t, [2, 1])?
+    blax.trace { mut g =>
+        let x = g.input([2, 3])
+        let y = g.broadcast(g.input([2, 3]), [2, 3])
+        let pool: Vec<blax.Var> = [x, y, g.broadcast(g.constant(table.clone()), [2, 3])]
+        for _ in 0..t.uint_span(1, 8) {
+            let a = pool[pool.len() - 1]
+            let c = pool[t.pick(pool.len())]
+            let two = g.scalar(2.0)
+            let next = match t.pick(12) {
+                0 => g.add(a, c),
+                1 => g.sub(c, a),
+                2 => g.mul(a, c),
+                3 => g.div(a, g.add(two, g.tanh(c))),
+                4 => g.neg(a),
+                5 => g.exp(g.tanh(a)),
+                6 => g.log(g.add(two, g.tanh(a))),
+                7 => g.transpose(g.reshape(a, [3, 2]), [1, 0]),
+                8 => g.matmul(g.matmul(a, g.transpose(c, [1, 0])), c),
+                9 => g.mul(c, g.sum_axes(a, [0])),
+                10 => g.sub(c, g.reshape(g.sum_axes(a, [1]), [2, 1])),
+                _ => g.reshape(g.transpose(g.reshape(a, [1, 2, 3]), [1, 2, 0]), [2, 3]),
+            }
+            pool.push(g.tanh(next))
+        }
+        [g.sum(pool[pool.len() - 1])]
+    }?
+}
+
+priv fn random_grad_agrees(mut t: std.Tape) -> bool needs { Sys } fails { blax.Error, Error } {
+    let slope = random_loss(mut t)?.grad()?
+    let inputs: Vec<blax.Tensor> = [random_tensor(mut t, [2, 3])?, random_tensor(mut t, [2, 3])?]
+    agrees(slope, inputs)?
+}
+
+test "the GPU agrees with the interpreter on random gradient graphs" {
+    provide { Sys } {
+        verify.property(seed: 4, trials: 60) { mut t => random_grad_agrees(mut t) ?? false }
+    }
+}
+
+test "the GPU agrees on limits, constants, empty shapes and scalars" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let x = g.input([6])
+            let zero = g.scalar(-0.0)
+            let table = g.constant(blax.Tensor.new([3, 1], [1.5, std.f64.INFINITY, -2.0]) ?? blax.Tensor.scalar(0.0))
+            let grid = g.reshape(x, [3, 2])
+            [
+                g.tanh(x), g.exp(x), g.log(x), g.div(g.scalar(1.0), zero), g.add(grid, table),
+                g.mul(g.input([0, 4]), g.scalar(2.0)), g.add(g.input([]), g.scalar(1.0)), x,
+            ]
+        }?
+        let x = blax.Tensor.new([6], [0.0, 200.0, -200.0, 1.0, std.f64.NAN, std.f64.INFINITY])?
+        assert agrees(f, [x, blax.Tensor.new([0, 4], [])?, blax.Tensor.scalar(3.0)])?
+    }
+}
+
+test "one program runs many times" {
+    provide { Sys } {
+        let f = blax.trace { mut g => [g.mul(g.input([2]), g.scalar(2.0))] }?
+        let p = compile(f)?
+        defer Program.close(move p)
+        for i in 0..50 {
+            let x = i.to_f64()
+            assert p.run([blax.Tensor.new([2], [x, 1.0])?])? == [blax.Tensor.new([2], [2.0 * x, 2.0])?]
+        }
+    }
+}
+
+test "run refuses a wrong input" {
+    provide { Sys } {
+        let p = compile(blax.trace { mut g => [g.neg(g.input([2]))] }?)?
+        defer Program.close(move p)
+        let refused = try { let _ = p.run([])?; false } catch {
+            blax.Error.InputCount { expected, actual } => expected == 1 && actual == 0,
+            _ => ?,
+        }
+        assert refused
+    }
+}
+
+test "the GPU agrees on sums and products longer than one chunk" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let x = g.input([3, 5000])
+            let y = g.input([5000, 2])
+            [
+                g.sum(x), g.sum_axes(x, [0]), g.sum_axes(x, [1]), g.sum_axes(y, [0]), g.matmul(x, y),
+                g.matmul(g.reshape(x, [3, 5, 1000]), g.reshape(g.broadcast(y, [3, 5000, 2]), [3, 1000, 10])),
+            ]
+        }?
+        let x = [(i * 37 % 101).to_f64() / 101.0 for i in 0..15_000]
+        let y = [(i * 53 % 97).to_f64() / 97.0 - 0.5 for i in 0..10_000]
+        assert agrees(f, [blax.Tensor.new([3, 5000], x)?, blax.Tensor.new([5000, 2], y)?])?
+    }
+}
+
+test "a sum of 20 million ones is exact in f32" {
+    provide { Sys } {
+        let f = blax.trace { mut g => [g.sum(g.broadcast(g.input([]), [20_000_000]))] }?
+        assert on_gpu(f, [blax.Tensor.scalar(1.0)])? == [blax.Tensor.scalar(20_000_000.0)]
+    }
+}
+
+test "a sum of nothing is zero, and infinity stays infinity" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let none = g.input([2, 0])
+            [g.sum_axes(none, [1]), g.matmul(none, g.input([0, 3])), g.sum(g.input([3])), g.add(g.sum(none), g.scalar(1.0))]
+        }?
+        let limits = blax.Tensor.new([3], [1.0, std.f64.INFINITY, 2.0])?
+        assert agrees(f, [blax.Tensor.new([2, 0], [])?, blax.Tensor.new([0, 3], [])?, limits])?
+    }
+}

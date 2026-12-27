@@ -1,0 +1,53 @@
+namespace blax
+
+/// Row-major `f64` values. A scalar has the shape `[]`.
+@derive(Eq, Hash, Show)
+pub struct Tensor {
+    priv shape: Vec<u64>
+    priv data: Vec<f64>
+}
+
+pub fn Tensor.new(move shape: Vec<u64>, move data: Vec<f64>) -> Tensor fails { Error } {
+    let expected = count(shape)
+    if data.len() != expected { fail Error.DataLength { expected, actual: data.len() } }
+    Tensor { shape, data }
+}
+
+pub fn Tensor.scalar(x: f64) -> Tensor { Tensor { shape: [], data: [x] } }
+
+pub fn Tensor.shape(t: Tensor) -> [u64] { t.shape }
+
+pub fn Tensor.data(t: Tensor) -> [f64] { t.data }
+
+priv fn count(shape: Vec<u64>) -> u64 {
+    let n: u64 = 1
+    for d in shape { n *= d }
+    n
+}
+
+/// Elements to skip for one step along each axis.
+priv fn strides(shape: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(shape.len(), 1)
+    let step: u64 = 1
+    let i = shape.len()
+    while i > 0 {
+        i -= 1
+        out[i] = step
+        step *= shape[i]
+    }
+    out
+}
+
+/// The offset that `strides` gives for each index of `shape`, in row-major order.
+// ponytail: builds the full index list, walk the axes in place if transpose or sum gets hot
+priv fn offsets(shape: Vec<u64>, strides: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    for axis in 0..shape.len() {
+        let next: Vec<u64> = Vec.with_capacity(out.len() * shape[axis])
+        for base in out {
+            for i in 0..shape[axis] { next.push(base + i * strides[axis]) }
+        }
+        out = next
+    }
+    out
+}

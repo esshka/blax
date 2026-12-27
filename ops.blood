@@ -1,0 +1,102 @@
+namespace blax
+
+pub fn Builder.input(mut b: Builder, move shape: Vec<u64>) -> Var {
+    let v = emit(mut b, .Input { shape }, [])
+    b.inputs.push(v)
+    v
+}
+
+pub fn Builder.constant(mut b: Builder, move value: Tensor) -> Var { emit(mut b, .Const { value }, []) }
+
+pub fn Builder.scalar(mut b: Builder, x: f64) -> Var { b.constant(Tensor.scalar(x)) }
+
+pub fn Builder.shape(b: Builder, a: Var) -> Vec<u64> { b.nodes[a.id].shape.clone() }
+
+pub fn Builder.add(mut b: Builder, x: Var, y: Var) -> Var { binary(mut b, .Add, x, y) }
+
+pub fn Builder.sub(mut b: Builder, x: Var, y: Var) -> Var { binary(mut b, .Sub, x, y) }
+
+pub fn Builder.mul(mut b: Builder, x: Var, y: Var) -> Var { binary(mut b, .Mul, x, y) }
+
+pub fn Builder.div(mut b: Builder, x: Var, y: Var) -> Var { binary(mut b, .Div, x, y) }
+
+pub fn Builder.neg(mut b: Builder, x: Var) -> Var { emit(mut b, .Neg, [x]) }
+
+pub fn Builder.exp(mut b: Builder, x: Var) -> Var { emit(mut b, .Exp, [x]) }
+
+pub fn Builder.log(mut b: Builder, x: Var) -> Var { emit(mut b, .Log, [x]) }
+
+pub fn Builder.tanh(mut b: Builder, x: Var) -> Var { emit(mut b, .Tanh, [x]) }
+
+pub fn Builder.transpose(mut b: Builder, x: Var, move perm: Vec<u64>) -> Var { emit(mut b, .Transpose { perm }, [x]) }
+
+pub fn Builder.reshape(mut b: Builder, x: Var, move shape: Vec<u64>) -> Var {
+    if b.shape(x) == shape { x } else { emit(mut b, .Reshape { shape }, [x]) }
+}
+
+pub fn Builder.broadcast(mut b: Builder, x: Var, move shape: Vec<u64>) -> Var {
+    if b.shape(x) == shape { x } else { emit(mut b, .Broadcast { shape }, [x]) }
+}
+
+/// The sum of all elements, with the shape `[]`.
+pub fn Builder.sum(mut b: Builder, x: Var) -> Var {
+    let axes = [axis for axis in 0..b.shape(x).len()]
+    b.sum_axes(x, axes)
+}
+
+/// Removes `axes`, which must increase.
+pub fn Builder.sum_axes(mut b: Builder, x: Var, move axes: Vec<u64>) -> Var {
+    if axes.is_empty() { x } else { emit(mut b, .Sum { axes }, [x]) }
+}
+
+/// A vector on the left is a row, and a vector on the right is a column.
+pub fn Builder.matmul(mut b: Builder, x: Var, y: Var) -> Var {
+    let sx = b.shape(x)
+    let sy = b.shape(y)
+    if sx.len() != 1 && sy.len() != 1 { return emit(mut b, .MatMul, [x, y]) }
+    let shape: Vec<u64> = []
+    if sx.len() > 1 { shape.push(sx[0]) }
+    if sy.len() > 1 { shape.push(sy[sy.len() - 1]) }
+    let row = if sx.len() == 1 { b.reshape(x, [1, sx[0]]) } else { x }
+    let col = if sy.len() == 1 { b.reshape(y, [sy[0], 1]) } else { y }
+    let out = emit(mut b, .MatMul, [row, col])
+    b.reshape(out, shape)
+}
+
+/// Puts the nodes of `f` into this graph and returns its outputs.
+pub fn Builder.call(mut b: Builder, f: Graph, args: Vec<Var>) -> Vec<Var> {
+    if args.len() != f.inputs.len() {
+        if b.error is .None { b.error = .Some(.InputCount { expected: f.inputs.len(), actual: args.len() }) }
+        return [Var { id: 0 } for _ in f.outputs]
+    }
+    let vars: Vec<Var> = []
+    let next: u64 = 0
+    for node in f.nodes {
+        if node.op is .Input { .. } {
+            let actual = b.shape(args[next])
+            if actual != node.shape && b.error is .None {
+                b.error = .Some(.InputShape { index: next, expected: node.shape.clone(), actual })
+            }
+            vars.push(args[next])
+            next += 1
+        } else {
+            vars.push(emit(mut b, node.op.clone(), [vars[a.id] for a in node.args]))
+        }
+    }
+    [vars[v.id] for v in f.outputs]
+}
+
+/// NumPy rules: align the shapes on the right, then stretch each axis of size 1.
+priv fn binary(mut b: Builder, move op: Op, x: Var, y: Var) -> Var {
+    let sx = b.shape(x)
+    let sy = b.shape(y)
+    let long = if sx.len() >= sy.len() { sx.clone() } else { sy.clone() }
+    let short = if sx.len() >= sy.len() { sy } else { sx }
+    let lead = long.len() - short.len()
+    for i in 0..short.len() {
+        if long[lead + i] == 1 { long[lead + i] = short[i] }
+    }
+    let wide_x = b.broadcast(x, long.clone())
+    let wide_y = b.broadcast(y, long)
+    emit(mut b, op, [wide_x, wide_y])
+}

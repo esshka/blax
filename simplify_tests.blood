@@ -1,0 +1,34 @@
+namespace blax
+
+test "the loss and its gradient share their nodes" {
+    let loss = trace { mut g => [g.sum(g.tanh(g.matmul(g.input([4, 3]), g.input([3, 2]))))] }?
+    let slope = loss.grad()?
+    let both = trace { mut g =>
+        let args: Vec<Var> = [g.input([4, 3]), g.input([3, 2])]
+        let out = g.call(loss, args)
+        out.append_copy(g.call(slope, args))
+        out
+    }?
+    let s = both.simplify()?
+    assert s.nodes.len() == slope.simplify()?.nodes.len() + 1
+}
+
+test "constants fold, and 0.0 stays apart from -0.0" {
+    let f = trace { mut g =>
+        let x = g.input([])
+        let four = g.add(g.scalar(1.0), g.scalar(3.0))
+        [g.mul(x, four), g.div(x, g.scalar(0.0)), g.div(x, g.scalar(-0.0))]
+    }?
+    let s = f.simplify()?
+    assert s.nodes.len() == 7
+    assert s.eval([Tensor.scalar(2.0)])? == [Tensor.scalar(8.0), Tensor.scalar(std.f64.INFINITY), Tensor.scalar(std.f64.NEG_INFINITY)]
+}
+
+test "pairs that cancel leave only the input" {
+    let f = trace { mut g =>
+        let x = g.input([2, 3])
+        let y = g.neg(g.neg(g.transpose(g.transpose(x, [1, 0]), [1, 0])))
+        [g.reshape(g.reshape(y, [6]), [2, 3])]
+    }?
+    assert f.simplify()?.nodes.len() == 1
+}
