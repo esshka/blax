@@ -76,7 +76,7 @@ bench/run.sh
 | 784-128-10 | 64 | **78 ms** | 117 ms |
 | 784-512-10 | 256 | **43 ms** | 52 ms |
 | 784-2048-10 | 256 | **99 ms** | 114 ms |
-| two convolutions, two pools, two layers | 256 | **585 ms** | 1133 ms |
+| two convolutions, two pools, two layers | 256 | **557 ms** | 1126 ms |
 
 MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here.
 
