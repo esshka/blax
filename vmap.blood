@@ -54,6 +54,8 @@ priv fn emit_wide(mut b: Builder, op: Op, args: Vec<Var>, size: u64) -> Var {
         .Input { .. } | .Const { .. } | .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Pick => {
             emit(mut b, op.clone(), args.clone())
         },
+        .Windows { axis, window } => b.windows(args[0], axis + 1, window),
+        .Overlap { axis, window, length } => emit(mut b, .Overlap { axis: axis + 1, window, length }, args.clone()),
         .Transpose { perm } => b.transpose(args[0], prepend(0, [p + 1 for p in perm])),
         .Reshape { shape } => b.reshape(args[0], prepend(size, shape)),
         .Broadcast { shape } => {

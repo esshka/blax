@@ -49,6 +49,16 @@ priv fn compute(node: Node, arg: u64 -> view Tensor from { arg }) -> Tensor {
             }
             out
         },
+        .Windows { axis, window } => {
+            let out: Vec<f64> = Vec.filled(count(shape), 0.0)
+            for_windows(arg(0).shape, axis, window) { flat, part => out[part] = arg(0).data[flat] }
+            out
+        },
+        .Overlap { axis, window, .. } => {
+            let out: Vec<f64> = Vec.filled(count(shape), 0.0)
+            for_windows(shape, axis, window) { flat, part => out[flat] += arg(0).data[part] }
+            out
+        },
         .Transpose { perm } => {
             let steps = strides(arg(0).shape)
             [arg(0).data[o] for o in offsets(shape, [steps[p] for p in perm])]
@@ -90,6 +100,25 @@ priv fn fold_axes(t: Tensor, axes: Vec<u64>, shape: Vec<u64>, start: f64, join: 
     let to = offsets(t.shape, kept)
     for i in 0..to.len() { out[to[i]] = join(out[to[i]], t.data[i]) }
     out
+}
+
+/// Calls `visit` with the place in the axis and the place in the windows, for each number that is not padding.
+priv fn for_windows(shape: Vec<u64>, axis: u64, window: Window, visit: (u64, u64) -> ()) {
+    let length = shape[axis]
+    let windows = window_count(window, length) ?? 0
+    let before = count(shape[0..axis].to_vec())
+    let after = count(shape[axis + 1..].to_vec())
+    for a in 0..before {
+        for i in 0..windows {
+            for j in 0..window.size {
+                let padded = i * window.step + j
+                if padded < window.pad || padded >= window.pad + length { continue }
+                let flat = (a * length + padded - window.pad) * after
+                let part = ((a * windows + i) * window.size + j) * after
+                for c in 0..after { visit(flat + c, part + c) }
+            }
+        }
+    }
 }
 
 priv fn zip(a: Tensor, b: Tensor, f: (f64, f64) -> f64) -> Vec<f64> { [f(a.data[i], b.data[i]) for i in 0..a.data.len()] }

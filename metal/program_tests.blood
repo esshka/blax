@@ -45,7 +45,7 @@ priv fn random_loss(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
             let a = pool[pool.len() - 1]
             let c = pool[t.pick(pool.len())]
             let two = g.scalar(2.0)
-            let next = match t.pick(18) {
+            let next = match t.pick(20) {
                 0 => g.add(a, c),
                 1 => g.sub(c, a),
                 2 => g.mul(a, c),
@@ -55,6 +55,8 @@ priv fn random_loss(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
                 6 => g.log(g.add(two, g.tanh(a))),
                 7 => g.transpose(g.reshape(a, [3, 2]), [1, 0]),
                 17 => g.mul(c, g.pick(a, g.sum(c))),
+                18 => g.sum_axes(g.windows(a, 1, blax.Window { size: 2, step: 2, pad: 2 }), [2]),
+                19 => g.mul(c, g.sum_axes(g.windows(a, 0, blax.Window { size: 2, pad: 1 }), [0, 1])),
                 12 => g.relu(a),
                 13 => g.maximum(a, c),
                 14 => g.select(g.less(c, g.scalar(0.1)), a, g.neg(c)),
@@ -191,5 +193,21 @@ test "the GPU agrees on comparisons and maxima with limits, NaN and long axes" {
         let y = blax.Tensor.new([6], [0.0, 3.0, 1.0, 5.0, std.f64.NAN, -4.0])?
         let long = blax.Tensor.new([3, 5000], [(i * 37 % 10_007).to_f64() - 20_000.0 for i in 0..15_000])?
         assert agrees(f, [x, y, long, blax.Tensor.new([2, 0], [])?])?
+    }
+}
+
+test "the GPU agrees on convolutions, pools and their derivatives" {
+    provide { Sys } {
+        for step in 1..=2 {
+            let loss = blax.trace { mut g =>
+                let y = g.conv(g.input([2, 12, 10, 3]), g.input([3, 3, 3, 8]), step, 1)
+                let small = g.max_pool(g.tanh(y), 2)
+                [g.sum(g.mul(small, small))]
+            }?
+            let x = blax.Tensor.new([2, 12, 10, 3], [(i * 37 % 101).to_f64() / 101.0 - 0.5 for i in 0..720])?
+            let w = blax.Tensor.new([3, 3, 3, 8], [(i * 53 % 97).to_f64() / 97.0 - 0.5 for i in 0..216])?
+            assert agrees(loss, [x.clone(), w.clone()])?
+            assert agrees(loss.grad()?, [x, w])?
+        }
     }
 }

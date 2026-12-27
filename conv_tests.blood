@@ -1,0 +1,74 @@
+namespace blax
+
+@derive(Show)
+priv struct Case { batch: u64, height: u64, width: u64, channels: u64, tall: u64, wide: u64, filters: u64, step: u64, pad: u64 }
+
+/// The definition of a convolution, one number at a time.
+priv fn plain_conv(c: Case, x: Tensor, w: Tensor) -> Tensor {
+    let rows = (c.height + 2 * c.pad - c.tall) / c.step + 1
+    let cols = (c.width + 2 * c.pad - c.wide) / c.step + 1
+    let data: Vec<f64> = []
+    for n in 0..c.batch {
+        for row in 0..rows {
+            for col in 0..cols {
+                for f in 0..c.filters {
+                    let sum: f64 = 0.0
+                    for i in 0..c.tall {
+                        for j in 0..c.wide {
+                            let y = row * c.step + i
+                            let z = col * c.step + j
+                            if y < c.pad || y >= c.pad + c.height || z < c.pad || z >= c.pad + c.width { continue }
+                            for k in 0..c.channels {
+                                let pixel = ((n * c.height + y - c.pad) * c.width + z - c.pad) * c.channels + k
+                                sum += x.data[pixel] * w.data[((i * c.wide + j) * c.channels + k) * c.filters + f]
+                            }
+                        }
+                    }
+                    data.push(sum)
+                }
+            }
+        }
+    }
+    Tensor { shape: [c.batch, rows, cols, c.filters], data }
+}
+
+priv fn conv_agrees(mut t: std.Tape) -> bool fails { Error } {
+    let c = Case {
+        batch: t.uint_span(1, 2),
+        height: t.uint_span(3, 7),
+        width: t.uint_span(3, 7),
+        channels: t.uint_span(1, 3),
+        tall: t.uint_span(1, 3),
+        wide: t.uint_span(1, 3),
+        filters: t.uint_span(1, 3),
+        step: t.uint_span(1, 3),
+        pad: t.uint_span(0, 2),
+    }
+    let x = random_tensor(mut t, [c.batch, c.height, c.width, c.channels])
+    let w = random_tensor(mut t, [c.tall, c.wide, c.channels, c.filters])
+    let f = trace { mut g => [g.conv(g.input(x.shape.clone()), g.input(w.shape.clone()), c.step, c.pad)] }?
+    close(f.eval([x.clone(), w.clone()])?[0], plain_conv(c, x, w), 0.000000001)
+}
+
+test "a convolution equals its definition" {
+    verify.property(seed: 8, trials: 200) { mut t => conv_agrees(mut t) ?? false }
+}
+
+test "windows, overlap and max_pool on known numbers" {
+    let f = trace { mut g =>
+        let x = g.input([4])
+        let parts = g.windows(x, 0, Window { size: 3, step: 2, pad: 1 })
+        [parts, g.max_pool(g.reshape(x, [1, 2, 2, 1]), 2)]
+    }?
+    let x = Tensor.new([4], [1.0, 2.0, 3.0, 4.0])?
+    assert f.eval([x.clone()])? == [Tensor.new([2, 3], [0.0, 1.0, 2.0, 2.0, 3.0, 4.0])?, Tensor.new([1, 1, 1, 1], [4.0])?]
+    // The derivative counts the windows that hold each number.
+    let total = trace { mut g => [g.sum(g.windows(g.input([4]), 0, Window { size: 3, step: 2, pad: 1 }))] }?
+    assert total.grad()?.eval([x])? == [Tensor.new([4], [1.0, 2.0, 1.0, 1.0])?]
+}
+
+test "conv and windows refuse shapes that do not fit" {
+    assert (try trace { mut g => [g.windows(g.input([4]), 0, Window { size: 5 })] }) is .Err
+    assert (try trace { mut g => [g.conv(g.input([4, 4]), g.input([3, 3, 1, 1]), 1, 0)] }) is .Err
+    assert (try trace { mut g => [g.conv(g.input([1, 8, 8, 2]), g.input([3, 3, 1, 4]), 1, 0)] }) is .Err
+}

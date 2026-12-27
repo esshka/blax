@@ -4,6 +4,20 @@ namespace blax
 @derive(Copy, Eq, Hash, Show)
 pub struct Var { priv id: u64 }
 
+/// Parts of an axis: `size` numbers, and the next part starts `step` later. `pad` zeros go before and after the axis.
+@derive(Copy, Eq, Hash, Show)
+pub struct Window {
+    pub size: u64
+    pub step: u64 = 1
+    pub pad: u64 = 0
+}
+
+/// The number of windows on an axis with `length` numbers.
+priv fn window_count(w: Window, length: u64) -> Option<u64> {
+    if w.size == 0 || w.step == 0 || length == 0 || length + 2 * w.pad < w.size { return .None }
+    .Some((length + 2 * w.pad - w.size) / w.step + 1)
+}
+
 /// Operands must have equal shapes: the `Builder` methods add each `Broadcast`.
 @derive(Eq, Hash, Show)
 pub enum Op {
@@ -29,6 +43,10 @@ pub enum Op {
     /// Arguments of the shapes [lead.., n, rest..] and [lead..]: for each place in `lead`, the part with that number.
     /// The number loses its fraction, and one that is out of range becomes the nearest in range.
     Pick
+    /// Replaces `axis` with two axes: the number of the window, and the place in it.
+    Windows { axis: u64, window: Window }
+    /// The opposite: puts the windows back on an axis with `length` numbers, and adds where they overlap.
+    Overlap { axis: u64, window: Window, length: u64 }
     Transpose { perm: Vec<u64> }
     Reshape { shape: Vec<u64> }
     Broadcast { shape: Vec<u64> }
@@ -127,6 +145,21 @@ priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
             let lead = args[1].len()
             if lead >= args[0].len() || args[0][0..lead].to_vec() != args[1] || args[0][lead] == 0 { return .None }
             .Some([args[0][axis] for axis in 0..args[0].len() if axis != lead])
+        },
+        .Windows { axis, window } => {
+            if axis >= args[0].len() { return .None }
+            let shape = args[0][0..axis].to_vec()
+            shape.push(window_count(window, args[0][axis])?)
+            shape.push(window.size)
+            shape.append_copy(args[0][axis + 1..].to_vec())
+            .Some(shape)
+        },
+        .Overlap { axis, window, length } => {
+            if axis + 1 >= args[0].len() || args[0][axis] != window_count(window, length)? || args[0][axis + 1] != window.size { return .None }
+            let shape = args[0][0..axis].to_vec()
+            shape.push(length)
+            shape.append_copy(args[0][axis + 2..].to_vec())
+            .Some(shape)
         },
         .Transpose { perm } => {
             let rank = args[0].len()

@@ -70,6 +70,11 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
             let yt = flip(mut b, node.args[1])
             [b.matmul(ct, yt), b.matmul(xt, ct)]
         },
+        .Windows { axis, window } => {
+            let length = b.shape(node.args[0])[axis]
+            [emit(mut b, .Overlap { axis, window, length }, [ct])]
+        },
+        .Overlap { axis, window, .. } => [b.windows(ct, axis, window)],
         .Pick => {
             // Only the picked part gets the derivative.
             let from = b.shape(node.args[0])

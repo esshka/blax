@@ -2,7 +2,7 @@
 
 The upper part of [JAX](https://github.com/jax-ml/jax), written in [Blood](https://blood-lang.org): trace a function into a graph, then transform the graph with `grad`, `vmap` and `optimize`. A small compiler turns the graph into Metal shaders and runs it on the GPU of a Mac. There is no C, Objective-C or Swift in the project.
 
-On an M1 Max, blax trains a small MNIST network faster than MLX, and its matrix product is level with or faster than Apple's own on most sizes. The [numbers](#numbers) are below, with the cases where it is slower.
+On an M1 Max, blax trains MNIST networks faster than MLX, and its matrix product is level with or faster than Apple's own on most sizes. The [numbers](#numbers) are below, with the cases where it is slower.
 
 > This is an experiment. Blood is pre-alpha and changes with each release. This code needs Blood 0.0.24.
 
@@ -53,7 +53,11 @@ done
 blood run mnist.main --release
 ```
 
-The MNIST program trains a 784-512-10 network for 5 epochs and gets about 97.5% of the test images right.
+The MNIST program trains a 784-512-10 network for 5 epochs and gets about 97.5% of the test images right. With convolutions it gets about 98.9%:
+
+```sh
+blood run mnist.main --release -- conv
+```
 
 ## Numbers
 
@@ -65,15 +69,16 @@ bench/run.sh
 
 ### MNIST: time for one epoch
 
-60,000 images, a network with one hidden layer, ReLU and Adam, in `f32`. All libraries use the same batches in the same order, and get about the same accuracy. The table has the fastest epoch of all runs, because the times change from run to run.
+60,000 images, ReLU and Adam, in `f32`. Both libraries use the same batches in the same order, and get about the same accuracy. The table has the fastest epoch of three runs of each, in turns.
 
 | Network | Batch | blax | MLX 0.33.0 |
 |---|---:|---:|---:|
-| 784-128-10 | 64 | **74 ms** | 127 ms |
-| 784-512-10 | 256 | **44 ms** | 53 ms |
-| 784-2048-10 | 256 | **109 ms** | 113 ms |
+| 784-128-10 | 64 | **78 ms** | 119 ms |
+| 784-512-10 | 256 | **45 ms** | 52 ms |
+| 784-2048-10 | 256 | **104 ms** | 114 ms |
+| two convolutions, two pools, two layers | 256 | **944 ms** | 1128 ms |
 
-MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here. JAX 0.12.2 needs 325 ms or more for the second network. That is its CPU version, so it is not a fair race.
+MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here.
 
 ### Matrix product: time on the GPU
 
@@ -111,6 +116,7 @@ A plain network, such as the one for MNIST, gains almost nothing from this.
 - **Operations are an `enum`.** When you add one, the Blood compiler names almost every place that has no rule for it.
 - **Kernels fuse.** `tanh(x * w + b)` is one shader. Results that share data come from one shader too, which reads the data once.
 - **`matmul` uses tiles of 8 × 8 SIMD blocks.** The compiler picks the tile for the size, and reads transposed or broadcast matrices in place. `vmap` over vectors with a shared matrix becomes one large product.
+- **A convolution is `windows` and `matmul`.** `windows` only changes the order of reading. Its derivative is `overlap`, which adds the windows back, and the other way round.
 - **`Loop` swaps buffers** between the steps, so no data goes back to the CPU.
 
 | File | Content |
@@ -122,16 +128,16 @@ A plain network, such as the one for MNIST, gains almost nothing from this.
 | `msl.blood`, `gemm.blood` | the compiler to Metal source |
 | `adam.blood` | the optimizer |
 | `metal/` | the only package that calls the system |
-| `mnist/` | the training program: `mnist.main [hidden size] [batch size]` |
-| `bench/` | the comparisons with MLX, JAX and Apple MPS |
+| `mnist/` | the training program: `mnist.main [hidden size \| conv] [batch size]` |
+| `bench/` | the comparisons with MLX and Apple MPS |
 
 ## Tests
 
-The 53 tests check random graphs, not only examples: derivatives against numeric ones, `vmap` against a loop, `optimize` against the original graph, and the GPU against the interpreter. The tiled `matmul` must equal three plain loops exactly.
+The 58 tests check random graphs, not only examples: derivatives against numeric ones, `vmap` against a loop, `optimize` against the original graph, and the GPU against the interpreter. The tiled `matmul` must equal three plain loops exactly, and a convolution must equal its definition.
 
 ## Limits
 
-- 19 operations. There are no convolutions, and no loops or conditions inside a graph.
+- 21 operations. There are no loops or conditions inside a graph.
 - The GPU calculates in `f32`, the CPU in `f64`. There are no other number types.
 - The interpreter for the CPU is simple and slow. It is there to check the GPU.
 - Only Metal. There is no backend for NVIDIA or for TPUs.

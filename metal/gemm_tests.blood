@@ -82,6 +82,17 @@ test "each shape of tile equals the plain loops" {
     }
 }
 
+test "a long inner side in segments equals the plain loops" {
+    provide { Sys } {
+        for inner in [512u64, 1000, 2063, 20_005] {
+            for left in [Layout.Plain, Layout.Turned] {
+                let c = Case { batch: 2, rows: 19, inner, cols: 34, left, right: .Plain }
+                assert (gpu_product(c)? == cpu_product(c)?)
+            }
+        }
+    }
+}
+
 test "vmap over vectors becomes one product without a copy of the matrix" {
     let one = blax.trace { mut g => [g.matmul(g.input([64]), g.input([64, 32]))] }?
     let s = one.vmap(256, [0])?.to_msl()?

@@ -92,7 +92,7 @@ pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
     }
     for unit in find_units(f, find_roots(f)) {
         match f.nodes[unit[0]].op {
-            .Sum { .. } | .MaxOver { .. } => write_reduction(mut m, f, unit[0]),
+            .Sum { .. } | .MaxOver { .. } | .Overlap { .. } => write_reduction(mut m, f, unit[0]),
             .MatMul => {
                 let p = product_of(f, f.nodes[unit[0]])
                 if fits_tiles(p) { write_tiles(mut m, f, unit[0], p) } else { write_reduction(mut m, f, unit[0]) }
@@ -126,25 +126,37 @@ priv fn find_stages(m: Module) -> Vec<Vec<u64>> {
     stages
 }
 
+/// A kernel can calculate this many lines again for a changed index. Longer code gets a buffer.
+const MOST_COPIED: u64 = 16
+
 /// The nodes that get a kernel and a buffer.
 priv fn find_roots(f: Graph) -> Vec<bool> {
     let roots: Vec<bool> = Vec.filled(f.nodes.len(), false)
+    // The lines of code for each node, back to the values that have a buffer.
+    let lines: Vec<u64> = Vec.filled(f.nodes.len(), 0)
     for v in f.outputs { roots[v.id] = true }
     for id in 0..f.nodes.len() {
         let node = f.nodes[id]
-        if node.op is .Sum { .. } | .MaxOver { .. } | .MatMul { roots[id] = true }
+        if !is_map(node.op) { roots[id] = true }
         if node.op is .MatMul {
             let p = product_of(f, node)
             roots[p.left.base.id] = true
             roots[p.right.base.id] = true
         }
         // A changed index makes a second copy of all code before it, so a chain of such changes would double
-        // the code at each step.
-        if node.op is .Transpose { .. } | .Reshape { .. } | .Pick {
-            for a in node.args {
-                let base = a
-                while f.nodes[base.id].op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } { base = f.nodes[base.id].args[0] }
-                if !(f.nodes[base.id].op is .Const { .. }) { roots[base.id] = true }
+        // the code at each step. Windows read a number many times.
+        lines[id] = 1
+        for a in node.args {
+            if !roots[a.id] { lines[id] = std.num.min(lines[id] + lines[a.id], MOST_COPIED + 1) }
+        }
+        if is_index_change(node.op) || node.op is .Overlap { .. } {
+            let base = node.args[0]
+            while is_index_change(f.nodes[base.id].op) { base = f.nodes[base.id].args[0] }
+            let is_one_to_one = node.op is .Transpose { .. } | .Reshape { .. } | .Broadcast { .. }
+            let is_short = is_one_to_one && lines[base.id] <= MOST_COPIED
+            if !(is_short || node.op is .Broadcast { .. } || f.nodes[base.id].op is .Const { .. }) {
+                roots[base.id] = true
+                lines[id] = 1
             }
         }
     }
@@ -157,7 +169,7 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
     while id > 0 {
         id -= 1
         let op = f.nodes[id].op
-        let is_cheap = op is .Const { .. } | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. }
+        let is_cheap = op is .Const { .. } || is_index_change(op)
         if users[id] == many && !is_cheap { roots[id] = true }
         let user = if roots[id] { id } else { users[id] }
         for a in f.nodes[id].args {
@@ -166,6 +178,11 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
     }
     for v in f.inputs { roots[v.id] = false }
     roots
+}
+
+/// These only read their argument at a different index.
+priv fn is_index_change(op: Op) -> bool {
+    op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } | .Pick | .Windows { .. }
 }
 
 /// What a kernel for a root reads: inputs and other roots.
@@ -182,7 +199,7 @@ priv fn sources_of(f: Graph, roots: Vec<bool>, id: u64) -> Sources {
     while (try open.pop()).ok() is .Some(next) {
         let (node, was_moved) = next
         let op = f.nodes[node].op
-        let is_moved = was_moved || op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } | .Pick
+        let is_moved = was_moved || op is .Overlap { .. } || is_index_change(op)
         for a in f.nodes[node].args {
             if !seen.insert((a.id, is_moved)) { continue }
             if roots[a.id] || f.nodes[a.id].op is .Input { .. } {
@@ -250,7 +267,7 @@ priv fn find_units(f: Graph, roots: Vec<bool>) -> Vec<Vec<u64>> {
     order
 }
 
-priv fn is_map(op: Op) -> bool { !(op is .Sum { .. } | .MaxOver { .. } | .MatMul) }
+priv fn is_map(op: Op) -> bool { !(op is .Sum { .. } | .MaxOver { .. } | .Overlap { .. } | .MatMul) }
 
 /// Whether `node` needs unit `target` first.
 priv fn depends(unit_of: Vec<Option<u64>>, reads: Vec<Vec<u64>>, node: u64, target: u64) -> bool {
@@ -333,6 +350,8 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) {
     let from = f.nodes[node.args[0].id].shape
     let reduced: Vec<u64> = match node.op {
         .Sum { axes } | .MaxOver { axes } => [from[axis] for axis in axes],
+        // The most windows that can hold one number.
+        .Overlap { window, .. } => [(window.size + window.step - 1) / window.step],
         _ => [from[from.len() - 1]],
     }
     let items = count(reduced)
@@ -345,13 +364,14 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) {
         let chunks = std.num.max((items + CHUNK - 1) / CHUNK, 1)
         let w = new_writer("o", node.shape)
         if places > 0 {
-            w.body.push("    uint o = i / $chunks;\n")
+            // Neighbour threads read neighbour columns, which are often in one line of the cache.
+            w.body.push("    uint o = i % $places;\n")
             w.axes = split_places(mut w, "o", node.shape)
-            w.body.push("    uint first = i % $chunks * $CHUNK;\n    float total = $start;\n")
+            w.body.push("    uint first = i / $places * $CHUNK;\n    float total = $start;\n")
             if items > 0 {
                 w.body.push("    for (uint r = first; r < min(first + ${CHUNK}u, ${items}u); r++) {\n")
                 let term = if partial is .Some(buffer) {
-                    read(mut w, buffer, "o * $items + r")
+                    read(mut w, buffer, "r * $places + o")
                 } else {
                     reduction_term(mut w, m, f, node, reduced)
                 }
@@ -387,6 +407,22 @@ priv fn reduction_term(mut w: Writer, m: Module, f: Graph, node: Node, reduced: 
             }
         }
         return element(mut w, m, f, node.args[0], at)
+    }
+    if node.op is .Overlap { axis, window, .. } {
+        // `r` counts back from the last window that starts before the number.
+        let back = inner[0]
+        let windows = f.nodes[node.args[0].id].shape[axis]
+        let padded = "(${outer[axis]} + ${window.pad})"
+        let place = "p${w.lines}"
+        let part = "a${w.lines}"
+        w.lines += 1
+        w.body.push("    uint $place = $padded % ${window.step} + $back * ${window.step};\n    int $part = int($padded / ${window.step}) - int($back);\n")
+        let at = outer[0..axis].to_vec()
+        at.push("uint(clamp($part, 0, ${windows - 1}))")
+        at.push("min($place, ${window.size - 1}u)")
+        at.append_cloned(outer[axis + 1..].to_vec())
+        let value = element(mut w, m, f, node.args[0], at)
+        return line(mut w, "$part >= 0 && $part < $windows && $place < ${window.size} ? $value : 0.0f")
     }
     let rank = outer.len()
     let left = outer.clone()
@@ -426,6 +462,17 @@ priv fn element(mut w: Writer, m: Module, f: Graph, v: Var, at: Vec<str>) -> str
                 for i in lead..at.len() { back.push(at[i].clone()) }
                 element(mut w, m, f, node.args[0], back)
             },
+            .Windows { axis, window } => {
+                let length = f.nodes[node.args[0].id].shape[axis]
+                let place = "p${w.lines}"
+                w.lines += 1
+                w.body.push("    int $place = int(${at[axis]} * ${window.step} + ${at[axis + 1]}) - ${window.pad};\n")
+                let back = at[0..axis].to_vec()
+                back.push("uint(clamp($place, 0, ${length - 1}))")
+                back.append_cloned(at[axis + 2..].to_vec())
+                let value = element(mut w, m, f, node.args[0], back)
+                if window.pad == 0 { value } else { line(mut w, "$place >= 0 && $place < $length ? $value : 0.0f") }
+            },
             .Transpose { perm } => {
                 let back: Vec<str> = at.clone()
                 for i in 0..perm.len() { back[perm[i]] = at[i].clone() }
@@ -444,7 +491,7 @@ priv fn element(mut w: Writer, m: Module, f: Graph, v: Var, at: Vec<str>) -> str
                 }
                 line(mut w, code)
             },
-            .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Sum { .. } | .MaxOver { .. } | .Input { .. } => {
+            .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Overlap { .. } | .Sum { .. } | .MaxOver { .. } | .Input { .. } => {
                 let args: Vec<str> = []
                 for a in node.args { args.push(element(mut w, m, f, a, at)) }
                 line(mut w, formula(node.op, args))
@@ -471,7 +518,7 @@ priv fn formula(op: Op, args: Vec<str>) -> str {
         .Less => "${args[0]} < ${args[1]} ? 1.0f : 0.0f",
         .Select => "${args[0]} != 0.0f ? ${args[1]} : ${args[2]}",
         // These always have a buffer or their own code. The bad name makes Metal refuse the source.
-        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Pick | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
+        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Overlap { .. } | .Windows { .. } | .Pick | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
     }
 }
 
