@@ -70,6 +70,24 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
             let yt = flip(mut b, node.args[1])
             [b.matmul(ct, yt), b.matmul(xt, ct)]
         },
+        .Pick => {
+            // Only the picked part gets the derivative.
+            let from = b.shape(node.args[0])
+            let lead = b.shape(node.args[1]).len()
+            let n = from[lead]
+            let last = b.scalar((n - 1).to_f64())
+            let positive = b.maximum(node.args[1], b.scalar(0.0))
+            let index = b.select(b.less(last, positive), last, positive)
+            let tall = [if axis < lead { from[axis] } else { 1 } for axis in 0..from.len()]
+            let along = [if axis == lead { n } else { 1 } for axis in 0..from.len()]
+            let wide_index = b.reshape(index, tall.clone())
+            let numbers = b.constant(Tensor { shape: along, data: [i.to_f64() for i in 0..n] })
+            let is_before_end = b.less(wide_index, b.add(numbers, b.scalar(1.0)))
+            let zero = b.scalar(0.0)
+            let hit = b.select(b.less(wide_index, numbers), zero, is_before_end)
+            let one_part = [if axis == lead { 1 } else { from[axis] } for axis in 0..from.len()]
+            [b.select(hit, b.reshape(ct, one_part), zero)]
+        },
         .Transpose { perm } => {
             let back: Vec<u64> = Vec.filled(perm.len(), 0)
             for i in 0..perm.len() { back[perm[i]] = i }

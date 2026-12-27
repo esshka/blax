@@ -9,12 +9,18 @@ const BLOCK: u64 = 8
 @derive(Copy)
 priv struct Tile { down: u64, across: u64, unroll: u64 }
 
-/// The shapes come from measurements on an M1 Max.
+/// Large tiles read less memory, but the GPU stays idle when it gets fewer than about 256 of them.
+/// The limits come from measurements on an M1 Max.
 priv fn tile_for(p: Product) -> Tile {
-    let size = p.rows * p.cols
-    let best = if size < 1 << 20 {
+    let blocks = p.rows / BLOCK * (p.cols / BLOCK)
+    let is_turned = p.left.steps[p.left.steps.len() - 1] != 1
+    let best = if blocks < 256 {
+        Tile { down: 1, across: 1, unroll: 4 }
+    } else if blocks < 3000 {
+        Tile { down: 2, across: 2, unroll: 2 }
+    } else if blocks < 1 << 14 || (is_turned && blocks < 1 << 15) {
         Tile { down: 4, across: 4, unroll: 2 }
-    } else if size < 1 << 21 {
+    } else if blocks < 1 << 15 {
         Tile { down: 4, across: 8, unroll: 1 }
     } else {
         Tile { down: 8, across: 4, unroll: 2 }
@@ -162,8 +168,7 @@ priv fn strided(f: Graph, v: Var) -> Option<Strided> {
     }
 }
 
-/// Returns the buffer of the new kernel.
-priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) -> u64 {
+priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) {
     let shape = in_memory(f.nodes[id].shape)
     let size = count(shape)
     let z_row = shape[shape.len() - 1]
@@ -220,7 +225,9 @@ priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) -> u64 {
         }
         w.body.push("    }\n")
     }
-    add_kernel(mut m, f.inputs.len(), w, size, .Tiles { count: count(p.batch) * down * across })
+    let out = add_buffer(mut m, size)
+    m.places[id] = .Some(out)
+    add_kernel(mut m, w, [out], .Tiles { count: count(p.batch) * down * across })
 }
 
 /// Adds the products for `k` in `from..to`, in steps of whole blocks.

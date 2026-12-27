@@ -45,7 +45,7 @@ priv fn random_loss(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
             let a = pool[pool.len() - 1]
             let c = pool[t.pick(pool.len())]
             let two = g.scalar(2.0)
-            let next = match t.pick(17) {
+            let next = match t.pick(18) {
                 0 => g.add(a, c),
                 1 => g.sub(c, a),
                 2 => g.mul(a, c),
@@ -54,6 +54,7 @@ priv fn random_loss(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
                 5 => g.exp(g.tanh(a)),
                 6 => g.log(g.add(two, g.tanh(a))),
                 7 => g.transpose(g.reshape(a, [3, 2]), [1, 0]),
+                17 => g.mul(c, g.pick(a, g.sum(c))),
                 12 => g.relu(a),
                 13 => g.maximum(a, c),
                 14 => g.select(g.less(c, g.scalar(0.1)), a, g.neg(c)),

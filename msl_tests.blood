@@ -37,7 +37,7 @@ test "a sum fuses its argument, and matmul gets its own kernel" {
 
 test "a large sum becomes a chain of kernels" {
     let f = trace { mut g => [g.sum(g.input([3_000_000]))] }?
-    assert [k.size for k in f.to_msl()?.kernels] == [2930, 3, 1]
+    assert [k.size for k in f.to_msl()?.kernels] == [93_750, 2930, 92, 3, 1]
 }
 
 test "a chain of index changes does not double the code at each step" {
@@ -47,4 +47,25 @@ test "a chain of index changes does not double the code at each step" {
         [h]
     }?
     assert f.to_msl()?.source.len() < 100_000
+}
+
+test "roots that share data become one kernel with several outputs" {
+    let f = trace { mut g =>
+        let x = g.input([8])
+        let y = g.exp(x)
+        [y, g.mul(y, x), g.neg(x), g.transpose(g.input([2, 4]), [1, 0])]
+    }?
+    let s = f.to_msl()?
+    assert [k.writes.len() for k in s.kernels] == [3, 1]
+    assert s.kernels[0].reads == [0]
+}
+
+test "a kernel does not join one that it needs through a third kernel" {
+    let f = trace { mut g =>
+        let x = g.input([8])
+        let y = g.exp(x)
+        [y, g.mul(x, g.sum(y))]
+    }?
+    let s = f.to_msl()?
+    assert s.kernels.len() == 3 && s.stages.len() == 3
 }

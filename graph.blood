@@ -26,6 +26,9 @@ pub enum Op {
     Select
     /// On the last two axes. The axes before them are batch axes.
     MatMul
+    /// Arguments of the shapes [lead.., n, rest..] and [lead..]: for each place in `lead`, the part with that number.
+    /// The number loses its fraction, and one that is out of range becomes the nearest in range.
+    Pick
     Transpose { perm: Vec<u64> }
     Reshape { shape: Vec<u64> }
     Broadcast { shape: Vec<u64> }
@@ -120,6 +123,11 @@ priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
         .Neg | .Exp | .Log | .Tanh | .Sqrt => .Some(args[0].clone()),
         .Select => if args[0] == args[1] && args[1] == args[2] { .Some(args[0].clone()) } else { .None },
         .MatMul => infer_matmul(args[0], args[1]),
+        .Pick => {
+            let lead = args[1].len()
+            if lead >= args[0].len() || args[0][0..lead].to_vec() != args[1] || args[0][lead] == 0 { return .None }
+            .Some([args[0][axis] for axis in 0..args[0].len() if axis != lead])
+        },
         .Transpose { perm } => {
             let rank = args[0].len()
             if perm.len() != rank { return .None }

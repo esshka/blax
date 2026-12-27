@@ -1,8 +1,5 @@
 namespace blax.metal
 
-/// More steps in one command save waits, but the system stops a command that takes too long.
-const STEPS_PER_COMMAND: u64 = 32
-
 /// A graph that runs many times on data that stays on the GPU. Finish with `close`.
 pub linear struct Loop {
     priv program: Program
@@ -31,13 +28,8 @@ priv fn check_carry(shader: blax.Shader, carry: u64) fails { blax.Error } {
 }
 
 pub fn Loop.run(mut l: Loop, steps: u64) needs { Sys } fails { Error } {
-    let left = steps
-    while left > 0 {
-        let times = std.num.min(left, STEPS_PER_COMMAND)
-        submit(l.program, mut l.buffers, times, l.carry)?
-        l.has_run = true
-        left -= times
-    }
+    submit(l.program, mut l.buffers, steps, l.carry)?
+    if steps > 0 { l.has_run = true }
 }
 
 /// Replaces input `index`, for example with the next batch of examples.

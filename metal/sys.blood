@@ -28,7 +28,8 @@ pub extern service Sys {
     @objc("maxTotalThreadsPerThreadgroup") priv fn max_group(pipeline: Obj) -> u64;
     @objc("threadExecutionWidth") priv fn simd_width(pipeline: Obj) -> u64;
     @objc("commandBuffer") priv fn commands(queue: Obj) -> Option<Obj>;
-    @objc("computeCommandEncoder") priv fn encoder(commands: Obj) -> Option<Obj>;
+    @objc("computeCommandEncoderWithDispatchType:") priv fn encoder(commands: Obj, dispatch_type: u64) -> Option<Obj>;
+    @objc("memoryBarrierWithScope:") priv fn barrier(encoder: Obj, scope: u64);
     @objc("setComputePipelineState:") priv fn set_pipeline(encoder: Obj, pipeline: Obj);
     @objc("setBuffer:offset:atIndex:") priv fn set_buffer(encoder: Obj, buffer: Obj, offset: u64, index: u64);
     @objc("dispatchThreads:threadsPerThreadgroup:") priv fn dispatch(encoder: Obj, move grid: Size, move group: Size);

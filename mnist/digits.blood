@@ -1,0 +1,43 @@
+namespace mnist
+
+pub const PIXELS: u64 = 784
+pub const CLASSES: u64 = 10
+
+/// `images` has `PIXELS` numbers from 0 to 1 for each label.
+pub struct Digits {
+    pub images: Vec<f64>
+    pub labels: Vec<u8>
+}
+
+pub enum Error {
+    /// The file does not have the format of MNIST.
+    Format { path: str }
+}
+
+/// Reads `<name>-images-idx3-ubyte.gz` and the labels for it.
+pub fn read_digits(folder: str, name: str) -> Digits needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let pixels = read_items("$folder/$name-images-idx3-ubyte.gz", 16)?
+    let labels = read_items("$folder/$name-labels-idx1-ubyte.gz", 8)?
+    if pixels.len() != labels.len() * PIXELS { fail Error.Format { path: "$folder/$name" } }
+    Digits { images: [p.to_f64() / 255.0 for p in pixels], labels }
+}
+
+/// The file has a header, with the number of items in bytes 4 to 7, and then one byte for each value.
+priv fn read_items(path: str, header: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let packed = std.sys.Fs.read(path)?
+    let raw: Vec<u8> = std.compress.gzip.decompress(packed, std.compress.gzip.DEFAULT_MAX_OUT) catch { _ => fail Error.Format { path: path.clone() } }
+    if raw.len() < header { fail Error.Format { path: path.clone() } }
+    raw[header..].to_vec()
+}
+
+/// The first `count * size` examples, as `count` matrices.
+pub fn Digits.batches(d: Digits, count: u64, size: u64) -> blax.Tensor fails { blax.Error } {
+    blax.Tensor.new([count, size, PIXELS], d.images[0..count * size * PIXELS].to_vec())?
+}
+
+/// A row for each of these examples, with 1 in the column of its label.
+pub fn Digits.batch_targets(d: Digits, count: u64, size: u64) -> blax.Tensor fails { blax.Error } {
+    let out: Vec<f64> = Vec.filled(count * size * CLASSES, 0.0)
+    for i in 0..count * size { out[i * CLASSES + d.labels[i].to_u64()] = 1.0 }
+    blax.Tensor.new([count, size, CLASSES], out)?
+}

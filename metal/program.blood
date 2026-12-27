@@ -4,7 +4,8 @@ namespace blax.metal
 pub linear struct Program {
     priv device: Owned
     priv queue: Owned
-    priv pipelines: Vec<Obj>
+    /// `.None` for an empty kernel, which has no source.
+    priv pipelines: Vec<Option<Obj>>
     priv shader: blax.Shader
 }
 
@@ -24,7 +25,7 @@ pub fn compile(f: blax.Graph) -> Program needs { Sys } fails { blax.Error, Error
 
 pub fn Program.close(move p: Program) needs { Sys } {
     let Program { device, queue, pipelines, .. } = p
-    release_all(pipelines)
+    release_pipelines(pipelines)
     release(move queue)
     release(move device)
 }
@@ -33,7 +34,13 @@ priv fn release_all(objects: Vec<Obj>) needs { Sys } {
     for o in objects { Sys.release(o) }
 }
 
-priv fn build_all(device: Obj, shader: blax.Shader) -> Vec<Obj> needs { Sys } fails { Error } {
+priv fn release_pipelines(pipelines: Vec<Option<Obj>>) needs { Sys } {
+    for p in pipelines {
+        if p is .Some(o) { Sys.release(o) }
+    }
+}
+
+priv fn build_all(device: Obj, shader: blax.Shader) -> Vec<Option<Obj>> needs { Sys } fails { Error } {
     let source = new_string(shader.source)?
     defer release(move source)
     let error: Option<Obj> = .None
@@ -42,13 +49,15 @@ priv fn build_all(device: Obj, shader: blax.Shader) -> Vec<Obj> needs { Sys } fa
     }
     let library = Owned { obj: made }
     defer release(move library)
-    let pipelines: Vec<Obj> = []
-    errdefer release_all(pipelines)
+    let pipelines: Vec<Option<Obj>> = []
+    errdefer release_pipelines(pipelines)
     for kernel in shader.kernels {
-        // An empty kernel has no source.
-        if kernel.size == 0 { continue }
+        if kernel.size == 0 {
+            pipelines.push(.None)
+            continue
+        }
         let pipeline = build(device, library.obj, kernel.name)?
-        pipelines.push(pipeline)
+        pipelines.push(.Some(pipeline))
         if kernel.grid is .Tiles { .. } && Sys.simd_width(pipeline) != 32 {
             fail Error.NoResource { what: "SIMD group of 32 threads" }
         }
@@ -87,42 +96,65 @@ priv fn load(p: Program, inputs: Vec<blax.Tensor>) -> Vec<Obj> needs { Sys } fai
         buffers.push(new_buffer(p.device.obj, size_of(blax.in_memory(t.shape().to_vec())))?)
         write(buffers[buffers.len() - 1], t)?
     }
-    for kernel in p.shader.kernels { buffers.push(new_buffer(p.device.obj, kernel.size)?) }
+    for size in p.shader.sizes { buffers.push(new_buffer(p.device.obj, size)?) }
     buffers
 }
 
-/// Runs the kernels `times` times in one command, and waits for the end.
+/// More steps in one command cost less, but the system stops a command that takes too long.
+const STEPS_PER_COMMAND: u64 = 8
+const COMMANDS_PER_WAIT: u64 = 32
+
+/// Runs the kernels `times` times, and waits for the end.
 /// After each time, output `i` and input `i` trade buffers, for `i` below `carry`.
 priv fn submit(p: Program, mut buffers: Vec<Obj>, times: u64, carry: u64) needs { Sys } fails { Error } {
-    let pool = Sys.pool_push()
-    defer Sys.pool_pop(pool)
+    let left = times
+    while left > 0 {
+        let pool = Sys.pool_push()
+        defer Sys.pool_pop(pool)
+        // The GPU works on the first commands while we write the next ones.
+        let sent: Vec<Obj> = []
+        while left > 0 && sent.len() < COMMANDS_PER_WAIT {
+            let steps = std.num.min(left, STEPS_PER_COMMAND)
+            sent.push(send(p, mut buffers, steps, carry)?)
+            left -= steps
+        }
+        Sys.wait(sent[sent.len() - 1])
+        for commands in sent {
+            if Sys.error_of(commands) is .Some(e) { fail Error.Run { message: message_of(.Some(e)) } }
+        }
+    }
+}
+
+priv fn send(p: Program, mut buffers: Vec<Obj>, steps: u64, carry: u64) -> Obj needs { Sys } fails { Error } {
     let .Some(commands) = Sys.commands(p.queue.obj) else { fail Error.NoResource { what: "command buffer" } }
-    let .Some(encoder) = Sys.encoder(commands) else { fail Error.NoResource { what: "encoder" } }
-    for _ in 0..times {
+    let concurrent: u64 = 1
+    let .Some(encoder) = Sys.encoder(commands, concurrent) else { fail Error.NoResource { what: "encoder" } }
+    for _ in 0..steps {
         encode(p, encoder, buffers)
         for i in 0..carry { buffers.swap(i, p.shader.outputs[i].buffer) }
     }
     Sys.end(encoder)
     Sys.commit(commands)
-    Sys.wait(commands)
-    if Sys.error_of(commands) is .Some(e) { fail Error.Run { message: message_of(.Some(e)) } }
+    commands
 }
 
 priv fn encode(p: Program, encoder: Obj, buffers: Vec<Obj>) needs { Sys } {
-    let next: u64 = 0
-    for k in 0..p.shader.kernels.len() {
-        let kernel = p.shader.kernels[k]
-        if kernel.size == 0 { continue }
-        let pipeline = p.pipelines[next]
-        next += 1
-        Sys.set_pipeline(encoder, pipeline)
-        Sys.set_buffer(encoder, buffers[p.shader.inputs.len() + k], 0, 0)
-        for i in 0..kernel.reads.len() { Sys.set_buffer(encoder, buffers[kernel.reads[i]], 0, i + 1) }
-        let (threads, group): (u64, u64) = match kernel.grid {
-            .Elements => (kernel.size, Sys.max_group(pipeline)),
-            .Tiles { count } => (count * 32, 32),
+    let all_buffers: u64 = 1
+    for stage in p.shader.stages {
+        Sys.barrier(encoder, all_buffers)
+        for k in stage {
+            let .Some(pipeline) = p.pipelines[k] else { continue }
+            let kernel = p.shader.kernels[k]
+            Sys.set_pipeline(encoder, pipeline)
+            let outs = kernel.writes.len()
+            for i in 0..outs { Sys.set_buffer(encoder, buffers[kernel.writes[i]], 0, i) }
+            for i in 0..kernel.reads.len() { Sys.set_buffer(encoder, buffers[kernel.reads[i]], 0, outs + i) }
+            let (threads, group): (u64, u64) = match kernel.grid {
+                .Elements => (kernel.size, Sys.max_group(pipeline)),
+                .Tiles { count } => (count * 32, 32),
+            }
+            Sys.dispatch(encoder, Size { width: threads, height: 1, depth: 1 }, Size { width: group, height: 1, depth: 1 })
         }
-        Sys.dispatch(encoder, Size { width: threads, height: 1, depth: 1 }, Size { width: group, height: 1, depth: 1 })
     }
 }
 

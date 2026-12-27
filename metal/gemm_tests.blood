@@ -9,9 +9,9 @@ priv struct Case { batch: u64, rows: u64, inner: u64, cols: u64, left: Layout, r
 priv fn draw_case(mut t: std.Tape) -> Case {
     Case {
         batch: t.uint_span(1, 3),
-        rows: t.uint_span(1, 80),
+        rows: t.uint_span(1, 160),
         inner: t.uint_span(1, 80),
-        cols: t.uint_span(1, 80),
+        cols: t.uint_span(1, 160),
         left: t.draw<Layout>(),
         right: t.draw<Layout>(),
     }
@@ -70,19 +70,21 @@ test "the tiled matmul equals the plain loops for all sizes and layouts" {
     }
 }
 
-test "the tiles for large results equal the plain loops too" {
+test "each shape of tile equals the plain loops" {
     provide { Sys } {
-        // The first result has more than 2^20 numbers, and the second more than 2^21.
-        let wide = Case { batch: 1, rows: 1027, inner: 21, cols: 1030, left: .Plain, right: .Turned }
-        let tall = Case { batch: 1, rows: 1501, inner: 21, cols: 1405, left: .Turned, right: .Plain }
-        assert (gpu_product(wide)? == cpu_product(wide)?)
-        assert (gpu_product(tall)? == cpu_product(tall)?)
+        // From the smallest tile to the largest, with sizes that do not fit the tiles.
+        for size in [(43u64, 50u64), (203, 190), (450, 467), (1027, 1030), (1501, 1405)] {
+            for left in [Layout.Plain, Layout.Turned] {
+                let c = Case { batch: 1, rows: size.0, inner: 37, cols: size.1, left, right: .Plain }
+                assert (gpu_product(c)? == cpu_product(c)?)
+            }
+        }
     }
 }
 
 test "vmap over vectors becomes one product without a copy of the matrix" {
     let one = blax.trace { mut g => [g.matmul(g.input([64]), g.input([64, 32]))] }?
     let s = one.vmap(256, [0])?.to_msl()?
-    assert [k.grid for k in s.kernels][0] == .Tiles { count: 8 }
+    assert [k.grid for k in s.kernels][0] == .Tiles { count: 128 }
     assert s.kernels[0].reads == [0, 1]
 }

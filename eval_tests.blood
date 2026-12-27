@@ -63,3 +63,13 @@ test "comparisons, select and maxima on known numbers" {
     assert y[3] == Tensor.new([2], [5.0, 4.0])?
     assert y[4] == Tensor.new([2, 3], [2.0, 5.0, 2.0, 4.0, 2.0, 2.0])?
 }
+
+test "pick takes one part, and stays in range" {
+    let f = trace { mut g => [g.pick(g.input([3, 2]), g.input([]))] }?
+    let x = Tensor.new([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    assert f.eval([x.clone(), Tensor.scalar(1.9)])? == [Tensor.new([2], [3.0, 4.0])?]
+    assert f.eval([x.clone(), Tensor.scalar(9.0)])? == [Tensor.new([2], [5.0, 6.0])?]
+    assert f.eval([x.clone(), Tensor.scalar(-1.0)])? == [Tensor.new([2], [1.0, 2.0])?]
+    // One index for each example.
+    assert f.vmap(2, [1])?.eval([x, Tensor.new([2], [2.0, 0.0])?])? == [Tensor.new([2, 2], [5.0, 6.0, 1.0, 2.0])?]
+}

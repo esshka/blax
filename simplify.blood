@@ -52,7 +52,7 @@ priv fn reduce(mut b: Builder, mut seen: Map<Key, Var>, move op: Op, move args: 
             }
             if b.shape(args[0]) == shape { return args[0] }
         },
-        .Input { .. } | .Const { .. } | .Add | .Sub | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Broadcast { .. } | .Sum { .. } | .MaxOver { .. } => {},
+        .Input { .. } | .Const { .. } | .Add | .Sub | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Pick | .Broadcast { .. } | .Sum { .. } | .MaxOver { .. } => {},
     }
     if fold(b, op, args) is .Some(value) { return reduce(mut b, mut seen, .Const { value: value.clone() }, []) }
     let bits: Vec<u64> = match op {

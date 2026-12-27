@@ -1,0 +1,10 @@
+/// Trains a network on handwritten digits, on the GPU of a Mac. Run `blood run mnist.main --release` in the root of the project.
+Package {
+    name: "mnist"
+    version: "0.1.0"
+    entry: "mnist.main"
+    deps: [
+        Dep { name: "blax" }
+        Dep { name: "blax.metal", allow_ffi: true }
+    ]
+}

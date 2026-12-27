@@ -44,6 +44,9 @@ pub fn Builder.select(mut b: Builder, condition: Var, x: Var, y: Var) -> Var {
     emit(mut b, .Select, [wide_condition, wide_x, wide_y])
 }
 
+/// Part number `index` of `x` along its first axis. An `index` with a shape picks once for each of the first axes of `x`.
+pub fn Builder.pick(mut b: Builder, x: Var, index: Var) -> Var { emit(mut b, .Pick, [x, index]) }
+
 /// The derivative at 0 is 0.
 pub fn Builder.relu(mut b: Builder, x: Var) -> Var { b.maximum(x, b.scalar(0.0)) }
 

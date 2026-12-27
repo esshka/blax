@@ -1,20 +1,26 @@
 namespace blax
 
-/// Metal source for a graph. The kernels must run in order.
-/// Buffers `0..inputs.len()` are the inputs. Kernel `k` writes buffer `inputs.len() + k`.
+/// Metal source for a graph.
+/// The first buffers are the inputs. The buffers in `sizes` come after them.
 pub struct Shader {
     pub source: str
     pub inputs: Vec<Vec<u64>>
+    /// The number of elements in each other buffer, with the spare places of `in_memory`.
+    pub sizes: Vec<u64>
     pub kernels: Vec<Kernel>
+    /// The numbers of the kernels that can run at the same time. The stages must run in order.
+    pub stages: Vec<Vec<u64>>
     pub outputs: Vec<Output>
 }
 
 pub struct Kernel {
     pub name: str
-    /// The number of elements in its buffer, with the spare places of `in_memory`. It has no source when this is 0.
+    /// The number of elements in each buffer that it writes. It has no source when this is 0.
     pub size: u64
     pub grid: Grid
-    /// The buffer for argument 1, 2, and so on. Argument 0 is its own buffer.
+    /// The buffers for the first arguments.
+    pub writes: Vec<u64>
+    /// The buffers for the arguments after them.
     // ponytail: Metal allows 31 arguments and refuses more with an error, split the kernel if a graph gets there
     pub reads: Vec<u64>
 }
@@ -33,11 +39,13 @@ pub struct Output {
     pub shape: Vec<u64>
 }
 
-/// One thread adds at most this many numbers. More would leave the GPU idle and lose `f32` precision.
-const CHUNK: u64 = 1024
+/// One thread joins at most this many numbers, because it waits for the memory at each one. Short sums are also more exact.
+const CHUNK: u64 = 32
 
 priv struct Module {
     source: str
+    inputs: u64
+    sizes: Vec<u64>
     kernels: Vec<Kernel>
     /// The buffer that holds each node, for nodes that have one.
     places: Vec<Option<u64>>
@@ -69,6 +77,8 @@ pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
     let f = prune(graph)?
     let m = Module {
         source: "#include <metal_stdlib>\nusing namespace metal;\n#pragma METAL fp math_mode(safe)\n",
+        inputs: f.inputs.len(),
+        sizes: [],
         kernels: [],
         places: Vec.filled(f.nodes.len(), .None),
     }
@@ -80,28 +90,40 @@ pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
             m.source.push("constant uint c$id[${value.data.len()}] = {$items};\n")
         }
     }
-    let roots = find_roots(f)
-    for id in 0..f.nodes.len() {
-        if !roots[id] { continue }
-        let buffer = match f.nodes[id].op {
-            .Sum { .. } | .MaxOver { .. } => write_reduction(mut m, f, id),
+    for unit in find_units(f, find_roots(f)) {
+        match f.nodes[unit[0]].op {
+            .Sum { .. } | .MaxOver { .. } => write_reduction(mut m, f, unit[0]),
             .MatMul => {
-                let p = product_of(f, f.nodes[id])
-                if fits_tiles(p) { write_tiles(mut m, f, id, p) } else { write_reduction(mut m, f, id) }
+                let p = product_of(f, f.nodes[unit[0]])
+                if fits_tiles(p) { write_tiles(mut m, f, unit[0], p) } else { write_reduction(mut m, f, unit[0]) }
             },
-            _ => write_map(mut m, f, id),
+            _ => write_map(mut m, f, unit),
         }
-        m.places[id] = .Some(buffer)
     }
     let outputs: Vec<Output> = []
     for v in f.outputs {
         let buffer = m.places[v.id] ?? 0
         if buffer < f.inputs.len() || outputs.any({ o => o.buffer == buffer }) {
-            buffer = write_copy(mut m, f, buffer, count(in_memory(f.nodes[v.id].shape)))
+            buffer = write_copy(mut m, buffer, count(in_memory(f.nodes[v.id].shape)))
         }
         outputs.push(Output { buffer, shape: f.nodes[v.id].shape.clone() })
     }
-    Shader { source: m.source.clone(), inputs: f.input_shapes(), kernels: m.kernels.clone(), outputs }
+    Shader { source: m.source.clone(), inputs: f.input_shapes(), sizes: m.sizes.clone(), kernels: m.kernels.clone(), stages: find_stages(m), outputs }
+}
+
+/// Each kernel goes into the first stage after all kernels that it reads.
+priv fn find_stages(m: Module) -> Vec<Vec<u64>> {
+    let stages: Vec<Vec<u64>> = []
+    // The first stage in which a kernel can read each buffer.
+    let ready: Vec<u64> = Vec.filled(m.inputs + m.sizes.len(), 0)
+    for k in 0..m.kernels.len() {
+        let stage: u64 = 0
+        for buffer in m.kernels[k].reads { stage = std.num.max(stage, ready[buffer]) }
+        if stage == stages.len() { stages.push([]) }
+        stages[stage].push(k)
+        for buffer in m.kernels[k].writes { ready[buffer] = stage + 1 }
+    }
+    stages
 }
 
 /// The nodes that get a kernel and a buffer.
@@ -118,7 +140,7 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
         }
         // A changed index makes a second copy of all code before it, so a chain of such changes would double
         // the code at each step.
-        if node.op is .Transpose { .. } | .Reshape { .. } {
+        if node.op is .Transpose { .. } | .Reshape { .. } | .Pick {
             for a in node.args {
                 let base = a
                 while f.nodes[base.id].op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } { base = f.nodes[base.id].args[0] }
@@ -146,17 +168,123 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
     roots
 }
 
+/// What a kernel for a root reads: inputs and other roots.
+priv struct Sources {
+    nodes: Vec<u64>
+    /// Those that it reads at a different index than its own.
+    moved: Vec<u64>
+}
+
+priv fn sources_of(f: Graph, roots: Vec<bool>, id: u64) -> Sources {
+    let out = Sources { nodes: [], moved: [] }
+    let seen: Set<(u64, bool)> = Set.new()
+    let open: Vec<(u64, bool)> = [(id, false)]
+    while (try open.pop()).ok() is .Some(next) {
+        let (node, was_moved) = next
+        let op = f.nodes[node].op
+        let is_moved = was_moved || op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } | .Pick
+        for a in f.nodes[node].args {
+            if !seen.insert((a.id, is_moved)) { continue }
+            if roots[a.id] || f.nodes[a.id].op is .Input { .. } {
+                if !out.nodes.contains(a.id) { out.nodes.push(a.id) }
+                if is_moved && !out.moved.contains(a.id) { out.moved.push(a.id) }
+            } else {
+                open.push((a.id, is_moved))
+            }
+        }
+    }
+    out
+}
+
+/// Metal allows 31 buffers for a kernel.
+const MOST_BUFFERS: u64 = 31
+
+/// Puts the roots into kernels, in an order that respects what they read. Roots of equal shape that share data
+/// go into one kernel, which reads this data only once.
+priv fn find_units(f: Graph, roots: Vec<bool>) -> Vec<Vec<u64>> {
+    let units: Vec<Vec<u64>> = []
+    // For each unit, all nodes that it reads.
+    let reads: Vec<Vec<u64>> = []
+    let unit_of: Vec<Option<u64>> = Vec.filled(f.nodes.len(), .None)
+    for id in 0..f.nodes.len() {
+        if !roots[id] { continue }
+        let from = sources_of(f, roots, id)
+        let home: Option<u64> = .None
+        if is_map(f.nodes[id].op) {
+            for u in 0..units.len() {
+                let first = f.nodes[units[u][0]]
+                if !is_map(first.op) || first.shape != f.nodes[id].shape { continue }
+                let shares = from.nodes.any { n => units[u].contains(n) || (count(f.nodes[n].shape) > 1 && reads[u].contains(n)) }
+                let fresh = [n for n in from.nodes if !reads[u].contains(n) && !units[u].contains(n)]
+                let fits = units[u].len() + 1 + reads[u].len() + fresh.len() <= MOST_BUFFERS
+                // The value of a member exists only at the index of the thread.
+                let is_at_index = !from.moved.any({ n => units[u].contains(n) })
+                if shares && fits && is_at_index && !from.nodes.any({ n => !units[u].contains(n) && depends(unit_of, reads, n, u) }) {
+                    home = .Some(u)
+                    break
+                }
+            }
+        }
+        let u = home ?? units.len()
+        if u == units.len() {
+            units.push([])
+            reads.push([])
+        }
+        units[u].push(id)
+        unit_of[id] = .Some(u)
+        for n in from.nodes {
+            if !reads[u].contains(n) && !units[u].contains(n) { reads[u].push(n) }
+        }
+    }
+    let order: Vec<Vec<u64>> = []
+    let is_done: Vec<bool> = Vec.filled(units.len(), false)
+    while order.len() < units.len() {
+        for u in 0..units.len() {
+            let is_ready = reads[u].all { n => if unit_of[n] is .Some(other) { is_done[other] } else { true } }
+            if !is_done[u] && is_ready {
+                is_done[u] = true
+                order.push(units[u].clone())
+            }
+        }
+    }
+    order
+}
+
+priv fn is_map(op: Op) -> bool { !(op is .Sum { .. } | .MaxOver { .. } | .MatMul) }
+
+/// Whether `node` needs unit `target` first.
+priv fn depends(unit_of: Vec<Option<u64>>, reads: Vec<Vec<u64>>, node: u64, target: u64) -> bool {
+    let seen: Vec<bool> = Vec.filled(reads.len(), false)
+    let open = [node].to_vec()
+    while (try open.pop()).ok() is .Some(next) {
+        let .Some(u) = unit_of[next] else { continue }
+        if u == target { return true }
+        if seen[u] { continue }
+        seen[u] = true
+        open.append_copy(reads[u])
+    }
+    false
+}
+
 priv fn new_writer(move flat: str, shape: Vec<u64>) -> Writer {
     Writer { body: "", flat, axes: [], shape: shape.clone(), reads: [], lines: 0, seen: Map.new() }
 }
 
-/// Returns the buffer of the new kernel.
-priv fn add_kernel(mut m: Module, inputs: u64, w: Writer, size: u64, grid: Grid) -> u64 {
+/// Returns the number of the new buffer.
+priv fn add_buffer(mut m: Module, size: u64) -> u64 {
+    m.sizes.push(size)
+    m.inputs + m.sizes.len() - 1
+}
+
+/// The source calls the buffers of `writes` `out`, `out1`, `out2` and so on.
+priv fn add_kernel(mut m: Module, w: Writer, move writes: Vec<u64>, grid: Grid) {
     let name = "k${m.kernels.len()}"
+    let size = m.sizes[writes[0] - m.inputs]
     if size > 0 {
         m.source.push("\nkernel void $name(device float* out [[buffer(0)]], ")
+        for k in 1..writes.len() { m.source.push("device float* out$k [[buffer($k)]], ") }
         for k in 0..w.reads.len() {
-            m.source.push("device const float* b${w.reads[k]} [[buffer(${k + 1})]], ")
+            m.source.push("device const float* b${w.reads[k]} [[buffer(${writes.len() + k})]], ")
         }
         let position = match grid {
             .Elements => "uint i [[thread_position_in_grid]]",
@@ -164,33 +292,43 @@ priv fn add_kernel(mut m: Module, inputs: u64, w: Writer, size: u64, grid: Grid)
         }
         m.source.push("$position) {\n${w.body}}\n")
     }
-    m.kernels.push(Kernel { name, size, grid, reads: w.reads.clone() })
-    inputs + m.kernels.len() - 1
+    m.kernels.push(Kernel { name, size, grid, writes, reads: w.reads.clone() })
 }
 
-/// One thread for each element.
-priv fn write_map(mut m: Module, f: Graph, id: u64) -> u64 {
-    let shape = f.nodes[id].shape
+/// One thread for each element of the nodes in `unit`, which have equal shapes.
+priv fn write_map(mut m: Module, f: Graph, unit: Vec<u64>) {
+    let shape = f.nodes[unit[0]].shape
     let w = new_writer("i", shape)
     let size = count(in_memory(shape))
     if size > 0 {
         w.axes = split_places(mut w, "i", shape)
         let at = w.axes.clone()
-        let result = element(mut w, m, f, Var { id }, at)
-        w.body.push("    out[i] = $result;\n")
+        for k in 0..unit.len() {
+            let result = element(mut w, m, f, Var { id: unit[k] }, at)
+            let out = if k == 0 { "out" } else { "out$k" }
+            w.body.push("    $out[i] = $result;\n")
+        }
     }
-    add_kernel(mut m, f.inputs.len(), w, size, .Elements)
+    let writes: Vec<u64> = []
+    for id in unit {
+        let buffer = add_buffer(mut m, size)
+        writes.push(buffer)
+        m.places[id] = .Some(buffer)
+    }
+    add_kernel(mut m, w, writes, .Elements)
 }
 
-priv fn write_copy(mut m: Module, f: Graph, buffer: u64, size: u64) -> u64 {
+priv fn write_copy(mut m: Module, buffer: u64, size: u64) -> u64 {
     let w = new_writer("i", [size])
     let value = read(mut w, buffer, "i")
     w.body.push("    out[i] = $value;\n")
-    add_kernel(mut m, f.inputs.len(), w, size, .Elements)
+    let out = add_buffer(mut m, size)
+    add_kernel(mut m, w, [out], .Elements)
+    out
 }
 
 /// `Sum`, `MaxOver`, and a `MatMul` too narrow for tiles: each kernel joins chunks, until one number for each element is left.
-priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
+priv fn write_reduction(mut m: Module, f: Graph, id: u64) {
     let node = f.nodes[id]
     let from = f.nodes[node.args[0].id].shape
     let reduced: Vec<u64> = match node.op {
@@ -222,8 +360,12 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
             }
             w.body.push("    out[i] = total;\n")
         }
-        let buffer = add_kernel(mut m, f.inputs.len(), w, places * chunks, .Elements)
-        if chunks == 1 { return buffer }
+        let buffer = add_buffer(mut m, places * chunks)
+        add_kernel(mut m, w, [buffer], .Elements)
+        if chunks == 1 {
+            m.places[id] = .Some(buffer)
+            return
+        }
         partial = .Some(buffer)
         items = chunks
     }
@@ -272,6 +414,18 @@ priv fn element(mut w: Writer, m: Module, f: Graph, v: Var, at: Vec<str>) -> str
                 let lead = shape.len() - from.len()
                 element(mut w, m, f, node.args[0], [if from[i] == 1 { "0" } else { at[lead + i].clone() } for i in 0..from.len()])
             },
+            .Pick => {
+                let from = f.nodes[node.args[0].id].shape
+                let lead = f.nodes[node.args[1].id].shape.len()
+                let index = element(mut w, m, f, node.args[1], at[0..lead].to_vec())
+                let part = "a${w.lines}"
+                w.lines += 1
+                w.body.push("    uint $part = uint(fmin(fmax($index, 0.0f), ${from[lead] - 1}.0f));\n")
+                let back = at[0..lead].to_vec()
+                back.push(part)
+                for i in lead..at.len() { back.push(at[i].clone()) }
+                element(mut w, m, f, node.args[0], back)
+            },
             .Transpose { perm } => {
                 let back: Vec<str> = at.clone()
                 for i in 0..perm.len() { back[perm[i]] = at[i].clone() }
@@ -317,7 +471,7 @@ priv fn formula(op: Op, args: Vec<str>) -> str {
         .Less => "${args[0]} < ${args[1]} ? 1.0f : 0.0f",
         .Select => "${args[0]} != 0.0f ? ${args[1]} : ${args[2]}",
         // These always have a buffer or their own code. The bad name makes Metal refuse the source.
-        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
+        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Pick | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
     }
 }
 

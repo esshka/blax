@@ -37,6 +37,18 @@ priv fn compute(node: Node, arg: u64 -> view Tensor from { arg }) -> Tensor {
         .Less => zip(arg(0), arg(1)) { x, y => if x < y { 1.0 } else { 0.0 } },
         .Select => [if arg(0).data[i] != 0.0 { arg(1).data[i] } else { arg(2).data[i] } for i in 0..count(shape)],
         .MatMul => matmul(arg(0), arg(1)),
+        .Pick => {
+            let from = arg(0).shape.clone()
+            let lead = arg(1).shape.len()
+            let size = count(from[lead + 1..].to_vec())
+            let out: Vec<f64> = Vec.with_capacity(count(shape))
+            for i in 0..arg(1).data.len() {
+                let part = std.num.min(arg(1).data[i].to_u64(), from[lead] - 1)
+                let start = (i * from[lead] + part) * size
+                for k in 0..size { out.push(arg(0).data[start + k]) }
+            }
+            out
+        },
         .Transpose { perm } => {
             let steps = strides(arg(0).shape)
             [arg(0).data[o] for o in offsets(shape, [steps[p] for p in perm])]
