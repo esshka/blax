@@ -40,6 +40,19 @@ test "a large sum becomes a chain of kernels" {
     assert [k.size for k in f.to_msl()?.kernels] == [93_750, 2930, 92, 3, 1]
 }
 
+test "row sums and maxima over attention scores need no intermediate buffers" {
+    let f = trace { mut g =>
+        let x = g.input([32, 4, 64, 64])
+        let top = g.max_axes(x, [3])
+        let centered = g.sub(x, g.reshape(top, [32, 4, 64, 1]))
+        [g.sum_axes(g.exp(centered), [3])]
+    }?
+    let s = f.to_msl()?
+    assert s.sizes == [8192, 8192]
+    assert s.kernels.len() == 2
+    for k in s.kernels { assert k.grid == .Tiles { count: 8192 } }
+}
+
 test "a chain of index changes does not double the code at each step" {
     let f = trace { mut g =>
         let h = g.input([2, 3])

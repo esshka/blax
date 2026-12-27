@@ -184,7 +184,7 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
 
 /// These only read their argument at a different index.
 priv fn is_index_change(op: Op) -> bool {
-    op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } | .Reverse { .. } | .Pick | .Windows { .. }
+    op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } | .Reverse { .. } | .Pick | .Gather { .. } | .Windows { .. }
 }
 
 /// The memory is slower than the arithmetic. So this compares only the numbers that go through the memory:
@@ -395,7 +395,8 @@ priv fn write_copy(mut m: Module, buffer: u64, size: u64) -> u64 {
     out
 }
 
-/// `Sum`, `MaxOver`, and a `MatMul` too narrow for tiles: each kernel joins chunks, until one number for each element is left.
+/// Reduce a row in one SIMD group when each lane has at most one chunk of work.
+/// For other layouts and longer sums, keep reducing chunks until one number remains.
 priv fn write_reduction(mut m: Module, f: Graph, id: u64) {
     let node = f.nodes[id]
     let from = f.nodes[node.args[0].id].shape
@@ -407,6 +408,12 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) {
     }
     let items = count(reduced)
     let places = count(in_memory(node.shape))
+    if node.op is .Sum { axes } | .MaxOver { axes } {
+        if axes.len() == 1 && axes[0] + 1 == from.len() && items >= 32 && items <= 32 * CHUNK && places > 0 {
+            write_row_reduction(mut m, f, id, reduced, places)
+            return
+        }
+    }
     let is_max = node.op is .MaxOver { .. }
     let start = if is_max { "-INFINITY" } else { "0.0f" }
     // The buffer with the partial results of the kernel before.
@@ -440,6 +447,33 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) {
         partial = .Some(buffer)
         items = chunks
     }
+}
+
+/// One SIMD group per row. Neighbouring lanes read neighbouring columns, and the
+/// reduction stays in registers, including when the input is a fused expression.
+priv fn write_row_reduction(mut m: Module, f: Graph, id: u64, reduced: Vec<u64>, places: u64) {
+    let node = f.nodes[id]
+    let w = new_writer()
+    w.axes = split_places(mut w, "tile", node.shape)
+    let is_max = node.op is .MaxOver { .. }
+    let start = if is_max { "-INFINITY" } else { "0.0f" }
+    w.body.push("    float total = $start;\n")
+    if is_max { w.body.push("    uint zero = 0;\n") }
+    w.body.push("    for (uint r = lane; r < ${reduced[0]}; r += 32) {\n")
+    let term = reduction_term(mut w, m, f, node, reduced)
+    if is_max {
+        // NaN wins. At a tie between signed zeros the last column wins.
+        w.body.push("    if ($term == 0.0f) zero = 2 * r + uint(signbit($term));\n")
+        w.body.push("    total = ${larger_code("total", term)};\n    }\n")
+        w.body.push("    total = simd_any(isnan(total)) ? NAN : simd_max(total);\n")
+        w.body.push("    if (total == 0.0f) total = (simd_max(zero) & 1) ? -0.0f : 0.0f;\n")
+    } else {
+        w.body.push("    total += $term;\n    }\n    total = simd_sum(total);\n")
+    }
+    w.body.push("    if (lane == 0) out[tile] = total;\n")
+    let out = add_buffer(mut m, places)
+    m.places[id] = .Some(out)
+    add_kernel(mut m, w, [out], .Tiles { count: places })
 }
 
 /// The variable with number `r` of the numbers to join.
@@ -504,14 +538,15 @@ priv fn element(mut w: Writer, m: Module, f: Graph, v: Var, at: Vec<str>) -> str
                 let lead = shape.len() - from.len()
                 element(mut w, m, f, node.args[0], [if from[i] == 1 { "0" } else { at[lead + i].clone() } for i in 0..from.len()])
             },
-            .Pick => {
+            .Pick | .Gather { .. } => {
                 let from = f.nodes[node.args[0].id].shape
                 let lead = f.nodes[node.args[1].id].shape.len()
+                let axis = pick_axis(node.op, lead)
                 let index = element(mut w, m, f, node.args[1], at[0..lead].to_vec())
                 let part = "a${w.lines}"
                 w.lines += 1
-                w.body.push("    uint $part = uint(fmin(fmax($index, 0.0f), ${from[lead] - 1}.0f));\n")
-                let back = at[0..lead].to_vec()
+                w.body.push("    uint $part = uint(fmin(fmax($index, 0.0f), ${from[axis] - 1}.0f));\n")
+                let back = at[0..axis].to_vec()
                 back.push(part)
                 for i in lead..at.len() { back.push(at[i].clone()) }
                 element(mut w, m, f, node.args[0], back)
@@ -576,7 +611,7 @@ priv fn formula(op: Op, args: Vec<str>) -> str {
         .Less => "${args[0]} < ${args[1]} ? 1.0f : 0.0f",
         .Select => "${args[0]} != 0.0f ? ${args[1]} : ${args[2]}",
         // These always have a buffer or their own code. The bad name makes Metal refuse the source.
-        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Overlap { .. } | .Conv { .. } | .Reverse { .. } | .Windows { .. } | .Pick | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
+        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Overlap { .. } | .Conv { .. } | .Reverse { .. } | .Windows { .. } | .Pick | .Gather { .. } | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
     }
 }
 

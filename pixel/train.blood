@@ -1,0 +1,91 @@
+namespace pixel
+
+priv const BATCH: u64 = 32
+priv const PER_BATCH: u64 = BATCH * CONTEXT
+priv const EPOCHS: u64 = 5
+
+/// Keep one stream per batch lane. Shift the labels before splitting into windows, so the last
+/// glyph in each window also has a target. Never cross the train/validation boundary.
+priv fn batches(text: [u8], count: u64, offset: u64) -> blax.Tensor fails { blax.Error } {
+    let data: Vec<f64> = Vec.with_capacity(count * PER_BATCH)
+    for step in 0..count {
+        for lane in 0..BATCH {
+            let first = (lane * count + step) * CONTEXT + offset
+            for i in first..first + CONTEXT { data.push(text[i].to_f64()) }
+        }
+    }
+    blax.Tensor.new([count, BATCH, CONTEXT], data)?
+}
+
+/// Wrap either Adam or validation. The font is fixed data. Only the rendered batch reaches f.
+priv fn step(f: blax.Graph, count: u64) -> blax.Graph fails { blax.Error } {
+    let inputs = f.input_shapes()
+    blax.trace { mut g =>
+        let batch = g.input([])
+        let total = g.input([])
+        let args = [g.input(inputs[i].clone()) for i in 0..inputs.len() - 2]
+        let font = g.input([CLASSES, HEIGHT, WIDTH])
+        let text = g.pick(g.input([count, BATCH, CONTEXT]), batch)
+        args.push(g.gather(font, text))
+        args.push(g.pick(g.input([count, BATCH, CONTEXT]), batch))
+        let result = g.call(f, args)
+        let next = g.add(batch, g.scalar(1.0))
+        let current = g.select(g.less(next, g.scalar(count.to_f64())), next, g.scalar(0.0))
+        let sum = g.add(total, result[result.len() - 1])
+        let out: Vec<blax.Var> = [current, sum]
+        for i in 0..result.len() - 1 { out.push(result[i]) }
+        out
+    }?.simplify()?
+}
+
+priv fn open_loop(f: blax.Graph, move weights: Vec<blax.Tensor>, training: bool, font: blax.Tensor, text: [u8]) -> blax.metal.Loop
+    needs { blax.metal.Sys } fails { blax.Error, blax.metal.Error } {
+    let state: Vec<blax.Tensor> = [blax.Tensor.scalar(0.0), blax.Tensor.scalar(0.0)]
+    if training { state.append_move(blax.adam_start(weights)) } else { state.append_move(weights) }
+    let carry = if training { state.len() } else { 2 }
+    let count = (text.len() - 1) / PER_BATCH
+    state.push(font.clone())
+    state.push(batches(text, count, 0)?)
+    state.push(batches(text, count, 1)?)
+    blax.metal.Loop.open(step(f, count)?, state, carry)?
+}
+
+priv fn train(font: blax.Tensor, folder: str) -> f64 needs { std.sys.Fs, std.sys.Stdio, blax.metal.Sys }
+    fails { Error, std.sys.IoError, blax.Error, blax.metal.Error } {
+    let text = std.sys.Fs.read("data/pixel/input.txt")?
+    let split = text.len() * 9 / 10
+    if split <= PER_BATCH || text.len() - split <= PER_BATCH || text.any({ c => c != 10 && (c < 32 || c > 126) }) {
+        fail Error.Corpus
+    }
+    let count = (split - 1) / PER_BATCH
+    let held = (text.len() - split - 1) / PER_BATCH
+    let weights = start()?
+    // The MLX benchmark reads these same f32 values.
+    save("$folder/start.f32", weights)?
+    let f = loss(BATCH)?
+    let adam = f.adam(weights.len(), blax.Adam {})?
+    let fit = open_loop(adam, weights.clone(), true, font, text[0..split])?
+    defer blax.metal.Loop.close(move fit)
+    let valid = open_loop(f, weights.clone(), false, font, text[split..])?
+    defer blax.metal.Loop.close(move valid)
+    std.sys.Stdio.eprintln("$count training batches, $held validation batches, $PER_BATCH targets per batch")
+    let val_loss = 0.0
+    for epoch in 1..=EPOCHS {
+        fit.write(1, blax.Tensor.scalar(0.0))?
+        let begin = std.perf.now_ns()
+        fit.run(count)?
+        let ms = (std.perf.now_ns() - begin) / 1_000_000
+        for i in 0..weights.len() {
+            weights[i] = fit.read(2 + i)?
+            valid.write(2 + i, weights[i])?
+        }
+        valid.write(1, blax.Tensor.scalar(0.0))?
+        valid.run(held)?
+        let train_loss = fit.read(1)?.data()[0] / count.to_f64()
+        val_loss = valid.read(1)?.data()[0] / held.to_f64()
+        if !train_loss.is_finite() || !val_loss.is_finite() { fail Error.Diverged }
+        std.sys.Stdio.eprintln("epoch $epoch: $ms ms, train $train_loss, validation $val_loss")
+    }
+    save("$folder/model.f32", weights)?
+    val_loss
+}

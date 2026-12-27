@@ -73,3 +73,26 @@ test "pick takes one part, and stays in range" {
     // One index for each example.
     assert f.vmap(2, [1])?.eval([x, Tensor.new([2], [2.0, 0.0])?])? == [Tensor.new([2, 2], [5.0, 6.0, 1.0, 2.0])?]
 }
+
+test "gather reads one shared table and adds the slopes of repeated rows" {
+    let f = trace { mut g => [g.gather(g.input([3, 2]), g.input([2, 2]))] }?
+    let table = Tensor.new([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+    let indices = Tensor.new([2, 2], [2.0, -1.0, 1.9, 7.0])?
+    let args: Vec<Tensor> = [table, indices]
+    assert f.eval(args.clone())? == [Tensor.new([2, 2, 2], [5.0, 6.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?]
+    let loss = trace { mut g => [g.sum(g.call(f, [g.input([3, 2]), g.input([2, 2])])[0])] }?
+    let d = loss.grad()?.eval(args)?
+    assert d[0] == Tensor.new([3, 2], [1.0, 1.0, 1.0, 1.0, 2.0, 2.0])?
+    assert d[1] == Tensor.new([2, 2], Vec.filled(4, 0.0))?
+}
+
+test "gather keeps separate tables under vmap and accepts an empty request" {
+    let f = trace { mut g => [g.gather(g.input([2]), g.input([2]))] }?
+    let tables = Tensor.new([2, 2], [1.0, 2.0, 3.0, 4.0])?
+    let indices = Tensor.new([2], [1.0, 0.0])?
+    assert f.vmap(2, [0])?.eval([tables, indices])? == [Tensor.new([2, 2], [2.0, 1.0, 4.0, 3.0])?]
+    let empty = trace { mut g => [g.gather(g.input([2]), g.input([0]))] }?
+    assert empty.eval([Tensor.new([2], [1.0, 2.0])?, Tensor.new([0], [])?])? == [Tensor.new([0], [])?]
+    let bad = try trace { mut g => [g.gather(g.input([0, 2]), g.input([3]))] }
+    assert bad is .Err(.Shape { .. })
+}

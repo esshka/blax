@@ -1,0 +1,32 @@
+namespace pixel
+
+test "future pixels cannot change earlier predictions" {
+    let f = model(1)?
+    let shape: Vec<u64> = [1, CONTEXT, HEIGHT, WIDTH]
+    let a = start()?
+    let b = a.clone()
+    let cut = CONTEXT / 2
+    a.push(blax.Tensor.new(shape.clone(), Vec.filled(CONTEXT * PIXELS, 0.0))?)
+    b.push(blax.Tensor.new(shape, [if i < cut * PIXELS { 0.0 } else { 1.0 } for i in 0..CONTEXT * PIXELS])?)
+    let x = f.eval(a)?
+    let y = f.eval(b)?
+    assert x[0].shape().eq([1, CONTEXT, CLASSES])
+    assert x[0].data()[0..cut * CLASSES].eq(y[0].data()[0..cut * CLASSES])
+    assert !x[0].data()[cut * CLASSES..].eq(y[0].data()[cut * CLASSES..])
+}
+
+test "the GPU learns to predict alternating glyphs from their pixels" {
+    provide { blax.metal.Sys } {
+        let text = [(65 + i % 2).to_u8() for i in 0..PER_BATCH + 1]
+        let font = blax.Tensor.new([CLASSES, HEIGHT, WIDTH], [if i / PIXELS == 65 { 1.0 } else { 0.0 } for i in 0..CLASSES * PIXELS])?
+        let weights = start()?
+        let adam = loss(BATCH)?.adam(weights.len(), blax.Adam {})?
+        let fit = open_loop(adam, weights, true, font, text)?
+        defer blax.metal.Loop.close(move fit)
+        fit.run(1)?
+        assert fit.read(1)?.data()[0] > 1.0
+        fit.write(1, blax.Tensor.scalar(0.0))?
+        fit.run(25)?
+        assert fit.read(1)?.data()[0] / 25.0 < 0.6
+    }
+}

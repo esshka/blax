@@ -1,0 +1,87 @@
+namespace pixel
+
+@derive(Copy)
+priv enum Error { Corpus, Prompt, Checkpoint, Diverged }
+
+priv fn save(path: str, w: Vec<blax.Tensor>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    for t in w {
+        for x in t.data() { bytes.push_u32_le(x.to_f32().to_bits()) }
+    }
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(bytes))?
+}
+
+priv fn load(path: str) -> Vec<blax.Tensor> needs { std.sys.Fs } fails { std.sys.IoError, Error, blax.Error } {
+    let bytes = std.sys.Fs.read(path)?
+    let out: Vec<blax.Tensor> = []
+    let at: u64 = 0
+    for shape in shapes() {
+        let n = shape[0] * shape[1]
+        if at + 4 * n > bytes.len() { fail Error.Checkpoint }
+        let data = [std.f32.from_bits(std.bytes.load_u32_le(bytes, at + 4 * i)).to_f64() for i in 0..n]
+        out.push(blax.Tensor.new(shape.clone(), data)?)
+        at += 4 * n
+    }
+    if at != bytes.len() { fail Error.Checkpoint }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { blax.metal.Sys } {
+        try {
+            let args = std.os.args()
+            if !args.is_empty() && (args.len() != 2 || (args[0] != "sample" && args[0] != "bench")) {
+                std.sys.Stdio.eprintln("usage: pixel.main [sample prompt.gray | bench output-directory]")
+                return 2
+            }
+            let gray = std.sys.Fs.read("data/pixel/font.gray")?
+            let font = blax.Tensor.new([CLASSES, HEIGHT, WIDTH], [x.to_f64() / 255.0 for x in gray])?
+            if args.is_empty() {
+                let _ = train(font, "data/pixel")?
+            } else if args[0] == "sample" {
+                sample(font, std.sys.Fs.read(args[1])?)?
+            } else {
+                let validation = train(font, args[1])?
+                std.sys.Stdio.write_out("$validation\n")?
+            }
+            0
+        } catch {
+            Error.Corpus => {
+                std.sys.Stdio.eprintln("expected printable ASCII and newlines, with at least one full batch in each split")
+                1
+            },
+            Error.Prompt => {
+                std.sys.Stdio.eprintln("expected one or more 8 x 16 grayscale glyphs")
+                1
+            },
+            Error.Checkpoint => {
+                std.sys.Stdio.eprintln("wrong size of the Pixel LM weights")
+                1
+            },
+            Error.Diverged => {
+                std.sys.Stdio.eprintln("non-finite loss or prediction")
+                1
+            },
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("cannot access $path")
+                1
+            },
+            blax.metal.Error.Compile { message } | blax.metal.Error.Run { message } => {
+                std.sys.Stdio.eprintln("Metal: $message")
+                1
+            },
+            blax.metal.Error.NoResource { what } => {
+                std.sys.Stdio.eprintln("Metal could not allocate $what")
+                1
+            },
+            blax.metal.Error.NoDevice | blax.metal.Error.NotRun => {
+                std.sys.Stdio.eprintln("Metal did not run the model")
+                1
+            },
+            e => {
+                std.sys.Stdio.eprintln("pixel: $e")
+                1
+            },
+        }
+    }
+}

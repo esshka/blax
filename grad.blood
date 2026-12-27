@@ -87,10 +87,13 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
             [emit(mut b, .Overlap { axis, window, length }, [ct])]
         },
         .Overlap { axis, window, .. } => [b.windows(ct, axis, window)],
-        .Pick => {
-            // Only the picked part gets the derivative.
-            let from = b.shape(node.args[0])
-            let lead = b.shape(node.args[1]).len()
+        .Pick | .Gather { .. } => {
+            // Give each lookup its own derivative, then add all lookups into the same table.
+            let table = b.shape(node.args[0])
+            let from = b.shape(node.args[1])
+            let lead = from.len()
+            let axis = pick_axis(node.op, lead)
+            from.append_copy(table[axis..].to_vec())
             let n = from[lead]
             let last = b.scalar((n - 1).to_f64())
             let positive = b.maximum(node.args[1], b.scalar(0.0))
@@ -103,7 +106,8 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
             let zero = b.scalar(0.0)
             let hit = b.select(b.less(wide_index, numbers), zero, is_before_end)
             let one_part = [if axis == lead { 1 } else { from[axis] } for axis in 0..from.len()]
-            [b.select(hit, b.reshape(ct, one_part), zero)]
+            let parts = b.select(hit, b.reshape(ct, one_part), zero)
+            [b.sum_axes(parts, [i for i in axis..lead])]
         },
         .Transpose { perm } => {
             let back: Vec<u64> = Vec.filled(perm.len(), 0)

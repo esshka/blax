@@ -14,7 +14,8 @@ priv struct Tile { down: u64, across: u64, unroll: u64 }
 priv fn tile_for(p: Product) -> Tile {
     // A long inner side gives work for more tiles, see `segments_for`.
     let rows = if p.lines.is_empty() { p.rows / BLOCK } else { lines_of(p) * blocks_in(p.rows) }
-    let blocks = rows * (p.cols / BLOCK) * std.num.clamp(p.inner * turns_of(p) / 1024, 1, MOST_SEGMENTS)
+    // Independent matrices share the dispatch. Even small attention heads can fill the GPU together.
+    let blocks = count(p.batch) * rows * (p.cols / BLOCK) * std.num.clamp(p.inner * turns_of(p) / 1024, 1, MOST_SEGMENTS)
     let is_turned = p.left.steps[p.left.steps.len() - 1] != 1
     let best = if !p.lines.is_empty() && blocks >= 3000 {
         // Each line of blocks has its own address, so few lines and many columns are best.

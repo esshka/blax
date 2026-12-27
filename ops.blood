@@ -47,6 +47,12 @@ pub fn Builder.select(mut b: Builder, condition: Var, x: Var, y: Var) -> Var {
 /// Part number `index` of `x` along its first axis. An `index` with a shape picks once for each of the first axes of `x`.
 pub fn Builder.pick(mut b: Builder, x: Var, index: Var) -> Var { emit(mut b, .Pick, [x, index]) }
 
+/// Looks up each index in the same table. [n, rest..] and [indices..] give [indices.., rest..].
+/// As in `pick`, indices are truncated and clipped to the available rows.
+pub fn Builder.gather(mut b: Builder, table: Var, indices: Var) -> Var {
+    emit(mut b, .Gather { batch: 0 }, [table, indices])
+}
+
 /// Replaces `axis` with two axes: the number of the window, and the place in it.
 pub fn Builder.windows(mut b: Builder, x: Var, axis: u64, window: Window) -> Var {
     let shape = b.shape(x)

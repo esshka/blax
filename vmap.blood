@@ -55,6 +55,7 @@ priv fn emit_wide(mut b: Builder, op: Op, args: Vec<Var>, size: u64) -> Var {
         .Input { .. } | .Const { .. } | .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Pick | .Conv { .. } => {
             emit(mut b, op.clone(), args.clone())
         },
+        .Gather { batch } => emit(mut b, .Gather { batch: batch + 1 }, args.clone()),
         .Reverse { axis } => b.reverse(args[0], axis + 1),
         .Windows { axis, window } => b.windows(args[0], axis + 1, window),
         .Overlap { axis, window, length } => emit(mut b, .Overlap { axis: axis + 1, window, length }, args.clone()),

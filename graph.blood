@@ -43,6 +43,8 @@ pub enum Op {
     /// Arguments of the shapes [lead.., n, rest..] and [lead..]: for each place in `lead`, the part with that number.
     /// The number loses its fraction, and one that is out of range becomes the nearest in range.
     Pick
+    /// Like Pick, with any number of indices per table. Only the first `batch` axes are shared.
+    Gather { batch: u64 }
     /// Images [batch, height, width, channels] and filters [height, width, channels, new channels], with a step of 1.
     /// `lower` replaces it with other operations before the calculation.
     Conv { pad_rows: u64, pad_cols: u64 }
@@ -146,10 +148,13 @@ priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
         .Neg | .Exp | .Log | .Tanh | .Sqrt => .Some(args[0].clone()),
         .Select => if args[0] == args[1] && args[1] == args[2] { .Some(args[0].clone()) } else { .None },
         .MatMul => infer_matmul(args[0], args[1]),
-        .Pick => {
-            let lead = args[1].len()
-            if lead >= args[0].len() || args[0][0..lead].to_vec() != args[1] || args[0][lead] == 0 { return .None }
-            .Some([args[0][axis] for axis in 0..args[0].len() if axis != lead])
+        .Pick | .Gather { .. } => {
+            let axis = pick_axis(op, args[1].len())
+            if axis >= args[0].len() || axis > args[1].len() || args[0][axis] == 0 { return .None }
+            if !args[0][0..axis].eq(args[1][0..axis]) { return .None }
+            let shape = args[1].clone()
+            shape.append_copy(args[0][axis + 1..].to_vec())
+            .Some(shape)
         },
         .Conv { pad_rows, pad_cols } => {
             if args[0].len() != 4 || args[1].len() != 4 || args[0][3] != args[1][2] { return .None }
@@ -190,6 +195,10 @@ priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
             .Some([args[0][axis] for axis in 0..args[0].len() if !axes.contains(axis)])
         },
     }
+}
+
+priv fn pick_axis(op: Op, rank: u64) -> u64 {
+    if op is .Gather { batch } { batch } else { rank }
 }
 
 priv fn infer_matmul(a: Vec<u64>, b: Vec<u64>) -> Option<Vec<u64>> {

@@ -1,0 +1,10 @@
+/// A causal transformer that reads grayscale glyphs and predicts the next ASCII byte.
+Package {
+    name: "pixel"
+    version: "0.1.0"
+    entry: "pixel.main"
+    deps: [
+        Dep { name: "blax" }
+        Dep { name: "blax.metal", allow_ffi: true }
+    ]
+}

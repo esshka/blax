@@ -1,0 +1,36 @@
+namespace pixel
+
+test "each target follows its glyph even at the end of a window" {
+    let text = [(32 + i % 95).to_u8() for i in 0..2 * PER_BATCH + 1]
+    let x = batches(text, 2, 0)?
+    let y = batches(text, 2, 1)?
+    for i in 0..2 * PER_BATCH {
+        let lane = i / (2 * CONTEXT)
+        let step = i / CONTEXT % 2
+        let at = (step * BATCH + lane) * CONTEXT + i % CONTEXT
+        assert x.data()[at] == text[i].to_f64()
+        assert y.data()[at] == text[i + 1].to_f64()
+    }
+}
+
+test "saving the model preserves every f32 weight and rejects a short checkpoint" {
+    provide { std.sys.MemFs } {
+        let w = start()?
+        save("/model", w)?
+        let restored = load("/model")?
+        for i in 0..w.len() {
+            assert w[i].shape().eq(restored[i].shape())
+            for k in 0..w[i].data().len() {
+                assert w[i].data()[k].to_f32().to_f64() == restored[i].data()[k]
+            }
+        }
+        std.sys.Fs.write("/model", [1, 2])?
+        assert try {
+            let _ = load("/model")?
+            false
+        } catch {
+            Error.Checkpoint => true,
+            _ => ?,
+        }
+    }
+}

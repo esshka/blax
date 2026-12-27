@@ -2,7 +2,7 @@
 
 The upper part of [JAX](https://github.com/jax-ml/jax), written in [Blood](https://blood-lang.org): trace a function into a graph, then transform the graph with `grad`, `vmap` and `optimize`. A small compiler turns the graph into Metal shaders and runs it on the GPU of a Mac. There is no C, Objective-C or Swift in the project.
 
-On an M1 Max, blax trains MNIST networks faster than MLX, and its matrix product is level with or faster than Apple's own on most sizes. The [numbers](#numbers) are below, with the cases where it is slower.
+On an M1 Max, blax trains the MNIST networks and the small [Pixel LM](#pixel-lm) faster than MLX. The [numbers](#numbers) below also compare matrix products with Apple's own.
 
 > This is an experiment. Blood is pre-alpha and changes with each release. This code needs Blood 0.0.24.
 
@@ -59,6 +59,24 @@ The MNIST program trains a 784-512-10 network for 5 epochs and gets about 97.5% 
 blood run mnist.main --release -- conv
 ```
 
+### Pixel LM
+
+This transformer reads a sequence of grayscale glyphs. At each position it predicts the next ASCII byte. There is no input tokenizer or learned character lookup. A single matrix projects the 128 pixel intensities of each cell into 64 features.
+
+Use [uv](https://docs.astral.sh/uv/) and the system Menlo font on macOS. The example trains for five epochs on [Tiny Shakespeare](https://github.com/karpathy/char-rnn/tree/master/data/tinyshakespeare).
+
+```sh
+mkdir -p data/pixel
+curl -fL -o data/pixel/input.txt https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
+uv run --no-project --with pillow==12.2.0 python pixel/render.py
+blood run pixel.main --release
+blood run pixel.main --release -- sample data/pixel/prompt.gray
+```
+
+The renderer makes a fixed font atlas and a prompt spelling `ROMEO:` followed by a newline. To try another prompt, run the renderer with a quoted string and repeat only the sample command. You can also supply raw pixels directly. Each cell is 8 pixels wide and 16 high, in row order, one byte per pixel from black (0) to white (255). Concatenate cells in reading order. The model expects aligned cells in this font. It uses the last 64 cells of a long prompt.
+
+During training, `gather` reads many glyphs from the fixed atlas in one operation. The model receives only the pixels. Space is blank and newline is drawn as ↵. The targets are the original bytes shifted by one place. The corpus can contain printable ASCII and newlines. Sampling writes 256 predicted bytes to stdout and renders each one back into the context before the next prediction. Weights live in `data/pixel/model.f32`.
+
 ## Numbers
 
 All numbers are from one machine: M1 Max with 32 GPU cores, 32 GB, macOS 27.2.1. Other chips will give other results, because the tile sizes were tuned on this one. To measure again, get the MNIST files as above, install [uv](https://docs.astral.sh/uv/) and Xcode, close other programs, and run:
@@ -79,6 +97,25 @@ bench/run.sh
 | two convolutions, two pools, two layers | 256 | **557 ms** | 1126 ms |
 
 MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here.
+
+### Pixel LM on Tiny Shakespeare
+
+Run `bench/run.sh pixel` after downloading the text and rendering the font. The script runs blax and MLX in turns three times each and keeps benchmark weights in a temporary directory. It checks that MLX reproduces the validation loss of the final blax weights within 0.00001 before training from the same initial weights.
+
+Both train 86,016 parameters in `f32` with Adam at 0.001. Each of two blocks has four causal attention heads, a 64–128–64 ReLU network, RMS normalization and residual connections. Positions have learned vectors. The causal mask uses `select` to set future scores to minus infinity before softmax. MLX uses `mx.fast.scaled_dot_product_attention`, `mx.fast.rms_norm`, `mx.compile` and `mx.async_eval`.
+
+The first 90% of the text is for training and the rest for validation. Each batch contains 32 windows of 64 glyphs. Both programs use the same order and discard incomplete batches. An epoch trains on 1,003,520 targets in 490 steps. The times below exclude the first epoch of each run, validation and file I/O. Loss is mean cross-entropy in nats per byte over 110,592 held-out targets after epoch five.
+
+| Library | Best epoch | Median epoch | Validation loss |
+|---|---:|---:|---:|
+| blax | **495 ms** | **521 ms** | 1.9885 |
+| MLX 0.33.0 | 696 ms | 701 ms | 1.9924 |
+
+The median epoch took 26% less time in blax. Across all 12 timed epochs per library, blax took 495–538 ms and MLX took 696–712 ms.
+
+The main bottleneck was reducing rows in attention and normalization. Previously each thread read up to 32 values in sequence and a second kernel combined partial results. Now a SIMD group reads neighbouring columns and combines them in registers. This cut the number of kernels per training step from 167 to 143. The matrix tile selector also counts all the heads in a batch when estimating how much work can run in parallel.
+
+Before these changes the median was 1,235.5 ms. The new order of `f32` additions changes rounding during training. Evaluating both checkpoints in MLX gave 1.9994 nats per byte before and 1.9885 after, with 45,603 and 45,669 correct next-byte predictions respectively.
 
 ### Matrix product: time on the GPU
 
@@ -132,15 +169,16 @@ A plain network, such as the one for MNIST, gains almost nothing from this.
 | `adam.blood` | the optimizer |
 | `metal/` | the only package that calls the system |
 | `mnist/` | the training program: `mnist.main [hidden size \| conv] [batch size]` |
+| `pixel/` | font rendering, training and generation from grayscale cells |
 | `bench/` | the comparisons with MLX and Apple MPS |
 
 ## Tests
 
-The 62 tests check random graphs, not only examples: derivatives against numeric ones, `vmap` against a loop, `optimize` against the original graph, and the GPU against the interpreter. The tiled `matmul` must equal three plain loops exactly, and a convolution must equal its definition.
+The tests compare derivatives with numeric ones, `vmap` with a loop, `optimize` with the original graph, and the GPU with the interpreter on random graphs. The tiled `matmul` must equal three plain loops exactly, and a convolution must equal its definition. Pixel LM tests check that changing future pixels leaves all earlier predictions unchanged.
 
 ## Limits
 
-- 23 operations. There are no loops or conditions inside a graph.
+- There are no loops or branches inside a graph. `select` chooses between two values at each position.
 - The GPU calculates in `f32`, the CPU in `f64`. There are no other number types.
 - The interpreter for the CPU is simple and slow. It is there to check the GPU.
 - Only Metal. There is no backend for NVIDIA or for TPUs.

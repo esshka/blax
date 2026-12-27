@@ -1,0 +1,98 @@
+namespace pixel
+
+priv const HEIGHT: u64 = 16
+priv const WIDTH: u64 = 8
+priv const PIXELS: u64 = HEIGHT * WIDTH
+priv const CLASSES: u64 = 128
+priv const CONTEXT: u64 = 64
+priv const DIM: u64 = 64
+priv const HEADS: u64 = 4
+priv const DEPTH: u64 = DIM / HEADS
+priv const BLOCKS: u64 = 2
+
+priv fn shapes() -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[PIXELS, DIM], [CONTEXT, DIM]]
+    for _ in 0..BLOCKS {
+        // Query, key, value, output, then the two layers of the feed-forward network.
+        for _ in 0..4 { out.push([DIM, DIM]) }
+        out.push([DIM, 2 * DIM])
+        out.push([2 * DIM, DIM])
+    }
+    out.push([DIM, CLASSES])
+    out
+}
+
+priv fn start() -> Vec<blax.Tensor> fails { blax.Error } {
+    let r = std.rand.seeded(1)
+    let out: Vec<blax.Tensor> = []
+    for shape in shapes() {
+        let spread = if out.len() == 1 { 0.02 } else { 1.0 / shape[0].to_f64().sqrt() }
+        out.push(blax.Tensor.new(shape.clone(), [spread * r.normal() for _ in 0..shape[0] * shape[1]])?)
+    }
+    out
+}
+
+/// RMS normalization of each row, independently of every other position.
+priv fn norm(mut g: blax.Builder, x: blax.Var) -> blax.Var {
+    let square = g.div(g.sum_axes(g.mul(x, x), [1]), g.scalar(DIM.to_f64()))
+    let rms = g.sqrt(g.add(square, g.scalar(0.00001)))
+    g.div(x, g.reshape(rms, [g.shape(x)[0], 1]))
+}
+
+priv fn heads(mut g: blax.Builder, x: blax.Var, w: blax.Var, batch: u64) -> blax.Var {
+    g.transpose(g.reshape(g.matmul(x, w), [batch, CONTEXT, HEADS, DEPTH]), [0, 2, 1, 3])
+}
+
+priv fn attention(mut g: blax.Builder, x: blax.Var, w: [blax.Var], batch: u64, future: blax.Var) -> blax.Var {
+    let q = heads(mut g, x, w[0], batch)
+    let k = heads(mut g, x, w[1], batch)
+    let v = heads(mut g, x, w[2], batch)
+    let scores = g.matmul(q, g.transpose(k, [0, 1, 3, 2]))
+    let scaled = g.div(scores, g.scalar(DEPTH.to_f64().sqrt()))
+    let masked = g.select(future, g.scalar(std.f64.NEG_INFINITY), scaled)
+    let column: Vec<u64> = [batch, HEADS, CONTEXT, 1]
+    let centered = g.sub(masked, g.reshape(g.max_axes(masked, [3]), column.clone()))
+    let weights = g.exp(centered)
+    let probs = g.div(weights, g.reshape(g.sum_axes(weights, [3]), column))
+    let joined = g.transpose(g.matmul(probs, v), [0, 2, 1, 3])
+    g.matmul(g.reshape(joined, [batch * CONTEXT, DIM]), w[3])
+}
+
+/// The only input after the weights is [batch, time, height, width] with intensities in [0, 1].
+/// Row t of the output predicts the ASCII byte at t + 1.
+priv fn model(batch: u64) -> blax.Graph fails { blax.Error } {
+    let positions = blax.Tensor.new([CONTEXT], [i.to_f64() for i in 0..CONTEXT])?
+    blax.trace { mut g =>
+        let w = [g.input(s.clone()) for s in shapes()]
+        let pixels = g.input([batch, CONTEXT, HEIGHT, WIDTH])
+        let pos = g.constant(positions.clone())
+        let future = g.less(g.reshape(pos, [CONTEXT, 1]), pos)
+        let flat = g.reshape(pixels, [batch * CONTEXT, PIXELS])
+        let patches = g.reshape(g.matmul(flat, w[0]), [batch, CONTEXT, DIM])
+        let x = g.reshape(g.add(patches, w[1]), [batch * CONTEXT, DIM])
+        for block in 0..BLOCKS {
+            let i = 2 + 6 * block
+            let h = norm(mut g, x)
+            let a = attention(mut g, h, w[i..i + 4], batch, future)
+            x = g.add(x, a)
+            let hidden = g.relu(g.matmul(norm(mut g, x), w[i + 4]))
+            x = g.add(x, g.matmul(hidden, w[i + 5]))
+        }
+        let logits = g.matmul(norm(mut g, x), w[w.len() - 1])
+        [g.reshape(logits, [batch, CONTEXT, CLASSES])]
+    }?
+}
+
+/// Cross entropy in nats. The targets are used only after the model has produced its logits.
+priv fn loss(batch: u64) -> blax.Graph fails { blax.Error } {
+    let f = model(batch)?
+    blax.trace { mut g =>
+        let inputs = [g.input(s.clone()) for s in f.input_shapes()]
+        let y = g.call(f, inputs)[0]
+        let target = g.input([batch, CONTEXT])
+        let centered = g.sub(y, g.reshape(g.max_axes(y, [2]), [batch, CONTEXT, 1]))
+        let total = g.log(g.sum_axes(g.exp(centered), [2]))
+        let chosen = g.pick(centered, target)
+        [g.div(g.sum(g.sub(total, chosen)), g.scalar((batch * CONTEXT).to_f64()))]
+    }?
+}

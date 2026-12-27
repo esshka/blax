@@ -143,6 +143,41 @@ test "the GPU agrees on sums and products longer than one chunk" {
     }
 }
 
+test "SIMD reductions handle partial rows, padded results and both size limits" {
+    provide { Sys } {
+        for width in [32u64, 65, 128, 1024, 1025] {
+            let f = blax.trace { mut g =>
+                let x = g.input([2, 67, width])
+                let y = g.mul(x, g.scalar(2.0))
+                [g.sum_axes(y, [2]), g.max_axes(y, [2])]
+            }?
+            let x = integers([2, 67, width], 3)?
+            assert on_gpu(f, [x.clone()])? == f.eval([x])?
+        }
+    }
+}
+
+test "a SIMD maximum keeps NaN, infinities and the sign of the last zero" {
+    provide { Sys } {
+        let f = blax.trace { mut g => [g.max_axes(g.input([5, 65]), [1])] }?
+        let data: Vec<f64> = Vec.filled(5 * 65, std.f64.NEG_INFINITY)
+        data[65 + 31] = std.f64.NAN
+        data[65 + 63] = std.f64.INFINITY
+        data[2 * 65] = std.f64.INFINITY
+        data[3 * 65 + 31] = 0.0
+        data[3 * 65 + 64] = -0.0
+        data[4 * 65 + 31] = -0.0
+        data[4 * 65 + 32] = 0.0
+        let out = on_gpu(f, [blax.Tensor.new([5, 65], data)?])?
+        let x = out[0].data()
+        assert x[0] == std.f64.NEG_INFINITY
+        assert x[1].is_nan()
+        assert x[2] == std.f64.INFINITY
+        assert 1.0 / x[3] == std.f64.NEG_INFINITY
+        assert 1.0 / x[4] == std.f64.INFINITY
+    }
+}
+
 test "a sum of 20 million ones is exact in f32" {
     provide { Sys } {
         let f = blax.trace { mut g => [g.sum(g.broadcast(g.input([]), [20_000_000]))] }?
@@ -210,5 +245,20 @@ test "the GPU agrees on convolutions, pools and their derivatives" {
             assert agrees(loss, [x.clone(), w.clone()])?
             assert agrees(loss.grad()?, [x, w])?
         }
+    }
+}
+
+test "gather and its gradient agree with the CPU for batched tables" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let rows = g.gather(g.input([3, 65]), g.input([2, 2]))
+            [g.sum(g.mul(rows, rows))]
+        }?.vmap(2, [0, 1])?
+        let loss = blax.trace { mut g => [g.sum(g.call(f, [g.input([2, 3, 65]), g.input([2, 2, 2])])[0])] }?
+        let tables = blax.Tensor.new([2, 3, 65], [i.to_f64() / 100.0 for i in 0..390])?
+        let indices = blax.Tensor.new([2, 2, 2], [1.0, 2.0, 1.0, 0.0, -1.0, 3.0, 1.5, 2.0])?
+        let inputs: Vec<blax.Tensor> = [tables, indices]
+        assert agrees(f, inputs)?
+        assert agrees(loss.grad()?, inputs)?
     }
 }

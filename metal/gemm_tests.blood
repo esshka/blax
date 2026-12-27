@@ -93,6 +93,21 @@ test "a long inner side in segments equals the plain loops" {
     }
 }
 
+test "many small attention heads share a dispatch with larger tiles" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let queries = g.transpose(g.input([32, 64, 4, 16]), [0, 2, 1, 3])
+            let keys = g.transpose(g.input([32, 64, 4, 16]), [0, 2, 3, 1])
+            [g.matmul(queries, keys)]
+        }?
+        let s = f.to_msl()?
+        assert s.kernels.len() == 1
+        assert s.kernels[0].grid == .Tiles { count: 512 }
+        let inputs = inputs_of(f)?
+        assert on_gpu(f, inputs)? == f.eval(inputs)?
+    }
+}
+
 test "vmap over vectors becomes one product without a copy of the matrix" {
     let one = blax.trace { mut g => [g.matmul(g.input([64]), g.input([64, 32]))] }?
     let s = one.vmap(256, [0])?.to_msl()?
