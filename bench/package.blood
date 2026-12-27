@@ -1,0 +1,9 @@
+/// Programs that measure the speed of blax. Run them with `bench/run.sh`.
+Package {
+    name: "bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "blax" }
+        Dep { name: "blax.metal", allow_ffi: true }
+    ]
+}

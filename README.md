@@ -57,23 +57,27 @@ The MNIST program trains a 784-512-10 network for 5 epochs and gets about 97.5% 
 
 ## Numbers
 
-All numbers are from one machine: M1 Max with 32 GPU cores, 32 GB, macOS 27.2.1. Other chips will give other results, because the tile sizes were tuned on this one.
+All numbers are from one machine: M1 Max with 32 GPU cores, 32 GB, macOS 27.2.1. Other chips will give other results, because the tile sizes were tuned on this one. To measure again, get the MNIST files as above, install [uv](https://docs.astral.sh/uv/) and Xcode, close other programs, and run:
+
+```sh
+bench/run.sh
+```
 
 ### MNIST: time for one epoch
 
-60,000 images, a network with one hidden layer, ReLU and Adam, in `f32`. All libraries use the same batches in the same order, and get the same accuracy after the same number of epochs. The first epoch is not counted.
+60,000 images, a network with one hidden layer, ReLU and Adam, in `f32`. All libraries use the same batches in the same order, and get about the same accuracy. The table has the fastest epoch of all runs, because the times change from run to run.
 
 | Network | Batch | blax | MLX 0.33.0 |
 |---|---:|---:|---:|
-| 784-128-10 | 64 | **74 ms** | 127–164 ms |
+| 784-128-10 | 64 | **74 ms** | 127 ms |
 | 784-512-10 | 256 | **44 ms** | 53 ms |
-| 784-2048-10 | 256 | **112 ms** | 116 ms |
+| 784-2048-10 | 256 | **109 ms** | 113 ms |
 
-MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here. JAX 0.12.2 needs 325 ms for the second network. That is its CPU version, so it is not a fair race.
+MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here. JAX 0.12.2 needs 325 ms or more for the second network. That is its CPU version, so it is not a fair race.
 
 ### Matrix product: time on the GPU
 
-Compared with `MPSMatrixMultiplication`, the matrix product in Apple's Metal Performance Shaders. Median of 12 to 40 runs, in turns, without the time to copy data or to start the command.
+Compared with `MPSMatrixMultiplication`, the matrix product in Apple's Metal Performance Shaders. Median of 12 to 40 runs, in turns, without the time to copy data or to start the command. The times for small sizes can be three times longer when the GPU runs at a low clock, but then this is true for both.
 
 | Size | blax | Apple MPS | |
 |---|---:|---:|---|
@@ -93,14 +97,12 @@ Compared with `MPSMatrixMultiplication`, the matrix product in Apple's Metal Per
 
 | Graph | `simplify` | `optimize` |
 |---|---:|---:|
-| `(A · B) · C` with a narrow `B` (2048×16×2048×256) | 312 µs | 40 µs |
-| the sum of `A · B`, 1024 × 1024 | 282 µs | 76 µs |
-| `A · diag(v)`, 1024 × 512 | 82 µs | 14 µs |
-| gradients for the weights of a low-rank layer (2048×16×2048) | 773 µs | 99–130 µs |
+| `(A · B) · C` with a narrow `B` (2048×16×2048×256) | 312–321 µs | 40–53 µs |
+| the sum of `A · B`, 1024 × 1024 | 282 µs | 77 µs |
+| `A · diag(v)`, 1024 × 512 | 82–92 µs | 12–14 µs |
+| gradients for the weights of a low-rank layer (2048×16×2048) | 770–805 µs | 97–130 µs |
 
 A plain network, such as the one for MNIST, gains almost nothing from this.
-
-The scripts for these comparisons are not in the repository yet.
 
 ## How it works
 
@@ -120,7 +122,8 @@ The scripts for these comparisons are not in the repository yet.
 | `msl.blood`, `gemm.blood` | the compiler to Metal source |
 | `adam.blood` | the optimizer |
 | `metal/` | the only package that calls the system |
-| `mnist/` | the training program |
+| `mnist/` | the training program: `mnist.main [hidden size] [batch size]` |
+| `bench/` | the comparisons with MLX, JAX and Apple MPS |
 
 ## Tests
 

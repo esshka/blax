@@ -1,9 +1,11 @@
 namespace mnist
 
-const HIDDEN: u64 = 512
-const BATCH: u64 = 256
 const EPOCHS: u64 = 5
 const PARAMS: u64 = 4
+
+/// The size of the hidden layer, and the number of images in one step.
+@derive(Copy)
+priv struct Size { hidden: u64 = 512, batch: u64 = 256 }
 
 /// Inputs: the four parameters and the images. Output: a number for each class.
 priv fn network(mut g: blax.Builder, w: Vec<blax.Var>, x: blax.Var) -> blax.Var {
@@ -11,33 +13,33 @@ priv fn network(mut g: blax.Builder, w: Vec<blax.Var>, x: blax.Var) -> blax.Var 
     g.add(g.matmul(h, w[2]), w[3])
 }
 
-priv fn params(mut g: blax.Builder) -> Vec<blax.Var> {
-    [g.input([PIXELS, HIDDEN]), g.input([HIDDEN]), g.input([HIDDEN, CLASSES]), g.input([CLASSES])]
+priv fn params(mut g: blax.Builder, size: Size) -> Vec<blax.Var> {
+    [g.input([PIXELS, size.hidden]), g.input([size.hidden]), g.input([size.hidden, CLASSES]), g.input([CLASSES])]
 }
 
 /// The mean cross-entropy of one batch.
-priv fn loss() -> blax.Graph fails { blax.Error } {
+priv fn loss(size: Size) -> blax.Graph fails { blax.Error } {
     blax.trace { mut g =>
-        let w = params(mut g)
-        let y = network(mut g, w, g.input([BATCH, PIXELS]))
+        let w = params(mut g, size)
+        let y = network(mut g, w, g.input([size.batch, PIXELS]))
         // The largest number leaves the exponents first, so that they cannot overflow.
-        let centered = g.sub(y, g.reshape(g.max_axes(y, [1]), [BATCH, 1]))
+        let centered = g.sub(y, g.reshape(g.max_axes(y, [1]), [size.batch, 1]))
         let total = g.log(g.sum_axes(g.exp(centered), [1]))
-        let chosen = g.sum_axes(g.mul(centered, g.input([BATCH, CLASSES])), [1])
-        [g.div(g.sum(g.sub(total, chosen)), g.scalar(BATCH.to_f64()))]
+        let chosen = g.sum_axes(g.mul(centered, g.input([size.batch, CLASSES])), [1])
+        [g.div(g.sum(g.sub(total, chosen)), g.scalar(size.batch.to_f64()))]
     }?
 }
 
 /// One step of Adam that picks its own batch. The first input and output is the number of the batch.
-priv fn step(batches: u64) -> blax.Graph fails { blax.Error } {
-    let adam = loss()?.adam(PARAMS, blax.Adam {})?
+priv fn step(size: Size, batches: u64) -> blax.Graph fails { blax.Error } {
+    let adam = loss(size)?.adam(PARAMS, blax.Adam {})?
     let shapes = adam.input_shapes()
     let states = shapes.len() - 2
     blax.trace { mut g =>
         let batch = g.input([])
         let args = [g.input(shapes[i].clone()) for i in 0..states]
-        args.push(g.pick(g.input([batches, BATCH, PIXELS]), batch))
-        args.push(g.pick(g.input([batches, BATCH, CLASSES]), batch))
+        args.push(g.pick(g.input([batches, size.batch, PIXELS]), batch))
+        args.push(g.pick(g.input([batches, size.batch, CLASSES]), batch))
         let next = g.add(batch, g.scalar(1.0))
         let out: Vec<blax.Var> = [g.select(g.less(next, g.scalar(batches.to_f64())), next, g.scalar(0.0))]
         out.append_copy(g.call(adam, args))
@@ -45,23 +47,23 @@ priv fn step(batches: u64) -> blax.Graph fails { blax.Error } {
     }?.simplify()?
 }
 
-priv fn start() -> Vec<blax.Tensor> fails { blax.Error } {
+priv fn start(size: Size) -> Vec<blax.Tensor> fails { blax.Error } {
     let r = std.rand.seeded(1)
     let spread1 = (2.0 / PIXELS.to_f64()).sqrt()
-    let spread2 = (2.0 / HIDDEN.to_f64()).sqrt()
+    let spread2 = (2.0 / size.hidden.to_f64()).sqrt()
     [
-        blax.Tensor.new([PIXELS, HIDDEN], [r.normal() * spread1 for _ in 0..PIXELS * HIDDEN])?,
-        blax.Tensor.new([HIDDEN], Vec.filled(HIDDEN, 0.0))?,
-        blax.Tensor.new([HIDDEN, CLASSES], [r.normal() * spread2 for _ in 0..HIDDEN * CLASSES])?,
+        blax.Tensor.new([PIXELS, size.hidden], [r.normal() * spread1 for _ in 0..PIXELS * size.hidden])?,
+        blax.Tensor.new([size.hidden], Vec.filled(size.hidden, 0.0))?,
+        blax.Tensor.new([size.hidden, CLASSES], [r.normal() * spread2 for _ in 0..size.hidden * CLASSES])?,
         blax.Tensor.new([CLASSES], Vec.filled(CLASSES, 0.0))?,
     ]
 }
 
 /// The share of right answers.
-priv fn accuracy(w: Vec<blax.Tensor>, d: Digits) -> f64 needs { blax.metal.Sys } fails { blax.Error, blax.metal.Error } {
+priv fn accuracy(size: Size, w: Vec<blax.Tensor>, d: Digits) -> f64 needs { blax.metal.Sys } fails { blax.Error, blax.metal.Error } {
     let n = d.labels.len()
     let f = blax.trace { mut g =>
-        let inner = params(mut g)
+        let inner = params(mut g, size)
         [network(mut g, inner, g.input([n, PIXELS]))]
     }?
     let p = blax.metal.compile(f)?
@@ -81,16 +83,16 @@ priv fn accuracy(w: Vec<blax.Tensor>, d: Digits) -> f64 needs { blax.metal.Sys }
     right.to_f64() / n.to_f64()
 }
 
-priv fn train(folder: str) needs { blax.metal.Sys, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError, blax.Error, blax.metal.Error } {
+priv fn train(folder: str, size: Size) needs { blax.metal.Sys, std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError, blax.Error, blax.metal.Error } {
     let data = read_digits(folder, "train")?
     let test_data = read_digits(folder, "t10k")?
-    let batches = data.labels.len() / BATCH
+    let batches = data.labels.len() / size.batch
     let state: Vec<blax.Tensor> = [blax.Tensor.scalar(0.0)]
-    state.append_move(blax.adam_start(start()?))
+    state.append_move(blax.adam_start(start(size)?))
     let carry = state.len()
-    state.push(data.batches(batches, BATCH)?)
-    state.push(data.batch_targets(batches, BATCH)?)
-    let l = blax.metal.Loop.open(step(batches)?, state, carry)?
+    state.push(data.batches(batches, size.batch)?)
+    state.push(data.batch_targets(batches, size.batch)?)
+    let l = blax.metal.Loop.open(step(size, batches)?, state, carry)?
     defer blax.metal.Loop.close(move l)
     for epoch in 1..=EPOCHS {
         let begin = std.perf.now_ns()
@@ -98,15 +100,23 @@ priv fn train(folder: str) needs { blax.metal.Sys, std.sys.Fs, std.sys.Stdio } f
         let ms = (std.perf.now_ns() - begin) / 1_000_000
         let w: Vec<blax.Tensor> = []
         for i in 1..=PARAMS { w.push(l.read(i)?) }
-        let share = accuracy(w, test_data)?
+        let share = accuracy(size, w, test_data)?
         std.sys.Stdio.eprintln("epoch $epoch: $ms ms, loss ${l.read(carry)?.data()[0]}, right answers on the test images ${share * 100.0}%")
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn size_from(args: Vec<str>) -> Size fails { std.Malformed, std.Overflow } {
+    let size = Size {}
+    if args.len() > 0 { size.hidden = std.num.parse_u64(args[0])? }
+    if args.len() > 1 { size.batch = std.num.parse_u64(args[1])? }
+    size
+}
+
+/// The arguments are the size of the hidden layer and of a batch. Both are optional.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     provide { blax.metal.Sys } {
         try {
-            train("data/mnist")?
+            train("data/mnist", size_from(std.os.args())?)?
             0
         } catch {
             Error.Format { path } => {
@@ -116,6 +126,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             std.sys.IoError { path, .. } => {
                 std.sys.Stdio.eprintln("cannot read $path")
                 1
+            },
+            std.Malformed { .. } | std.Overflow { .. } => {
+                std.sys.Stdio.eprintln("usage: mnist.main [hidden size] [batch size]")
+                2
             },
             blax.metal.Error.Compile { message } | blax.metal.Error.Run { message } => {
                 std.sys.Stdio.eprintln("the GPU refused the work: $message")

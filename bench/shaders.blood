@@ -1,0 +1,40 @@
+namespace bench.shaders
+
+priv const SIZES: [(u64, u64, u64); 11] = [
+    (64, 64, 64), (100, 100, 100), (256, 256, 256), (500, 500, 500), (700, 700, 700), (1000, 1001, 1030),
+    (1024, 1024, 1024), (1920, 1920, 1920), (2048, 2048, 2048), (3001, 3001, 3001), (256, 2048, 10),
+]
+
+priv fn write_all(folder: str) needs { std.sys.Fs } fails { blax.Error, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    for size in SIZES {
+        let (rows, inner, cols) = size
+        let f = blax.trace { mut g => [g.matmul(g.input([rows, inner]), g.input([inner, cols]))] }?
+        let shader = f.to_msl()?
+        if shader.kernels[0].grid is .Tiles { count } {
+            std.sys.write_text("$folder/${rows}_${inner}_${cols}_$count.metal", shader.source)?
+        }
+    }
+}
+
+/// Writes the shader for each matrix product as `<rows>_<inner>_<cols>_<tiles>.metal`, for `matmul.swift`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: bench.shaders.main <folder>")
+        return 2
+    }
+    try {
+        write_all(args[0])?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("cannot write $path")
+            1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("a graph is wrong")
+            1
+        },
+    }
+}

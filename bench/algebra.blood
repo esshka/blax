@@ -1,0 +1,66 @@
+namespace bench.algebra
+
+const WARM_UP: u64 = 50
+const RUNS: u64 = 200
+
+priv fn numbers(shape: Vec<u64>) -> blax.Tensor fails { blax.Error } {
+    let count: u64 = 1
+    for d in shape { count *= d }
+    blax.Tensor.new(shape.clone(), [((i * 37 % 1009).to_f64() / 1009.0 - 0.5) / 100.0 for i in 0..count])?
+}
+
+/// The time for one run on the GPU in microseconds, without copies.
+priv fn time(f: blax.Graph) -> u64 needs { blax.metal.Sys } fails { blax.Error, blax.metal.Error } {
+    let inputs: Vec<blax.Tensor> = []
+    for shape in f.input_shapes() { inputs.push(numbers(shape)?) }
+    let l = blax.metal.Loop.open(f, inputs, 0)?
+    defer blax.metal.Loop.close(move l)
+    l.run(WARM_UP)?
+    let begin = std.perf.now_ns()
+    l.run(RUNS)?
+    (std.perf.now_ns() - begin) / 1000 / RUNS
+}
+
+priv fn show(name: str, f: blax.Graph) needs { blax.metal.Sys, std.sys.Stdio } fails { blax.Error, blax.metal.Error } {
+    std.sys.Stdio.eprintln("$name: simplify ${time(f.simplify()?)?} us, optimize ${time(f.optimize()?)?} us")
+}
+
+priv fn show_all() needs { blax.metal.Sys, std.sys.Stdio } fails { blax.Error, blax.metal.Error } {
+    show("(A B) C, 2048x16x2048x256", blax.trace { mut g =>
+        [g.matmul(g.matmul(g.input([2048, 16]), g.input([16, 2048])), g.input([2048, 256]))]
+    }?)?
+    show("sum(A B), 1024x1024", blax.trace { mut g => [g.sum(g.matmul(g.input([1024, 1024]), g.input([1024, 1024])))] }?)?
+    let identity = blax.Tensor.new([512, 512], [if i % 513 == 0 { 1.0 } else { 0.0 } for i in 0..512 * 512])?
+    show("A diag(v), 1024x512", blax.trace { mut g =>
+        [g.matmul(g.input([1024, 512]), g.mul(g.input([512]), g.constant(identity.clone())))]
+    }?)?
+    let loss = blax.trace { mut g =>
+        let y = g.matmul(g.input([256, 2048]), g.matmul(g.input([2048, 16]), g.input([16, 2048])))
+        [g.sum(g.mul(y, y))]
+    }?
+    let slope = loss.grad()?
+    show("weight gradients of a low-rank layer, 2048x16x2048", blax.trace { mut g =>
+        let args: Vec<blax.Var> = [g.input([256, 2048]), g.input([2048, 16]), g.input([16, 2048])]
+        let d = g.call(slope, args)
+        [d[1], d[2]]
+    }?)?
+}
+
+/// Compares `simplify` with `optimize` on graphs with matrix products.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { blax.metal.Sys } {
+        try {
+            show_all()?
+            0
+        } catch {
+            blax.metal.Error.Compile { message } | blax.metal.Error.Run { message } => {
+                std.sys.Stdio.eprintln("the GPU refused the work: $message")
+                1
+            },
+            _ => {
+                std.sys.Stdio.eprintln("the measurement failed")
+                1
+            },
+        }
+    }
+}
