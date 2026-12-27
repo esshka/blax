@@ -1,0 +1,65 @@
+namespace blax
+
+@derive(Copy)
+pub struct Adam {
+    pub rate: f64 = 0.001
+    pub beta1: f64 = 0.9
+    pub beta2: f64 = 0.999
+    pub epsilon: f64 = 0.00000001
+}
+
+/// The first inputs of a graph from `Graph.adam`: `params`, two running means for each, and the number of steps.
+pub fn adam_start(move params: Vec<Tensor>) -> Vec<Tensor> {
+    let state = params.clone()
+    for _ in 0..2 {
+        for p in params { state.push(Tensor { shape: p.shape.clone(), data: Vec.filled(p.data.len(), 0.0) }) }
+    }
+    state.push(Tensor.scalar(0.0))
+    state
+}
+
+/// One training step. The first `params` inputs of `loss` are the parameters.
+/// Inputs: the state from `adam_start`, then the other inputs of `loss`. Outputs: the new state, then the loss before the step.
+pub fn Graph.adam(loss: Graph, params: u64, options: Adam) -> Graph fails { Error } {
+    let shapes = loss.input_shapes()
+    if params > shapes.len() { fail Error.NoInput { index: params, inputs: shapes.len() } }
+    let slope = loss.grad()?
+    trace { mut g =>
+        let w = [g.input(shapes[i].clone()) for i in 0..params]
+        let mean = [g.input(shapes[i].clone()) for i in 0..params]
+        let square = [g.input(shapes[i].clone()) for i in 0..params]
+        let steps = g.add(g.input([]), g.scalar(1.0))
+        let args = w.clone()
+        for i in params..shapes.len() { args.push(g.input(shapes[i].clone())) }
+        let d = g.call(slope, args)
+        // The means start at zero. These factors correct them in the first steps.
+        let share1 = missing_share(mut g, options.beta1, steps)
+        let share2 = missing_share(mut g, options.beta2, steps)
+        let new_w: Vec<Var> = []
+        let new_mean: Vec<Var> = []
+        let new_square: Vec<Var> = []
+        for i in 0..params {
+            let m = blend(mut g, options.beta1, mean[i], d[i])
+            let v = blend(mut g, options.beta2, square[i], g.mul(d[i], d[i]))
+            let size = g.add(g.sqrt(g.div(v, share2)), g.scalar(options.epsilon))
+            new_w.push(g.sub(w[i], g.mul(g.scalar(options.rate), g.div(g.div(m, share1), size))))
+            new_mean.push(m)
+            new_square.push(v)
+        }
+        let out = new_w
+        out.append_copy(new_mean)
+        out.append_copy(new_square)
+        out.push(steps)
+        out.push(g.call(loss, args)[0])
+        out
+    }?.simplify()?
+}
+
+/// `1 - beta ^ steps`
+priv fn missing_share(mut g: Builder, beta: f64, steps: Var) -> Var {
+    g.sub(g.scalar(1.0), g.exp(g.mul(steps, g.scalar(beta.ln()))))
+}
+
+priv fn blend(mut g: Builder, beta: f64, old: Var, new: Var) -> Var {
+    g.add(g.mul(g.scalar(beta), old), g.mul(g.scalar(1.0 - beta), new))
+}

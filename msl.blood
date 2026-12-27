@@ -64,7 +64,7 @@ pub fn in_memory(shape: Vec<u64>) -> Vec<u64> {
     out
 }
 
-/// Each `Sum`, `MatMul`, output and shared value gets a kernel. Other operations fuse into the kernel that uses them.
+/// Each `Sum`, `MaxOver`, `MatMul`, output and shared value gets a kernel. Other operations fuse into the kernel that uses them.
 pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
     let f = prune(graph)?
     let m = Module {
@@ -84,7 +84,7 @@ pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
     for id in 0..f.nodes.len() {
         if !roots[id] { continue }
         let buffer = match f.nodes[id].op {
-            .Sum { .. } => write_reduction(mut m, f, id),
+            .Sum { .. } | .MaxOver { .. } => write_reduction(mut m, f, id),
             .MatMul => {
                 let p = product_of(f, f.nodes[id])
                 if fits_tiles(p) { write_tiles(mut m, f, id, p) } else { write_reduction(mut m, f, id) }
@@ -110,7 +110,7 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
     for v in f.outputs { roots[v.id] = true }
     for id in 0..f.nodes.len() {
         let node = f.nodes[id]
-        if node.op is .Sum { .. } | .MatMul { roots[id] = true }
+        if node.op is .Sum { .. } | .MaxOver { .. } | .MatMul { roots[id] = true }
         if node.op is .MatMul {
             let p = product_of(f, node)
             roots[p.left.base.id] = true
@@ -189,17 +189,19 @@ priv fn write_copy(mut m: Module, f: Graph, buffer: u64, size: u64) -> u64 {
     add_kernel(mut m, f.inputs.len(), w, size, .Elements)
 }
 
-/// `Sum`, and a `MatMul` too narrow for tiles: each kernel adds chunks, until one number for each element is left.
+/// `Sum`, `MaxOver`, and a `MatMul` too narrow for tiles: each kernel joins chunks, until one number for each element is left.
 priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
     let node = f.nodes[id]
     let from = f.nodes[node.args[0].id].shape
     let reduced: Vec<u64> = match node.op {
-        .Sum { axes } => [from[axis] for axis in axes],
+        .Sum { axes } | .MaxOver { axes } => [from[axis] for axis in axes],
         _ => [from[from.len() - 1]],
     }
     let items = count(reduced)
     let places = count(in_memory(node.shape))
-    // The buffer with the partial sums of the kernel before.
+    let is_max = node.op is .MaxOver { .. }
+    let start = if is_max { "-INFINITY" } else { "0.0f" }
+    // The buffer with the partial results of the kernel before.
     let partial: Option<u64> = .None
     loop {
         let chunks = std.num.max((items + CHUNK - 1) / CHUNK, 1)
@@ -207,7 +209,7 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
         if places > 0 {
             w.body.push("    uint o = i / $chunks;\n")
             w.axes = split_places(mut w, "o", node.shape)
-            w.body.push("    uint first = i % $chunks * $CHUNK;\n    float sum = 0.0f;\n")
+            w.body.push("    uint first = i % $chunks * $CHUNK;\n    float total = $start;\n")
             if items > 0 {
                 w.body.push("    for (uint r = first; r < min(first + ${CHUNK}u, ${items}u); r++) {\n")
                 let term = if partial is .Some(buffer) {
@@ -215,9 +217,10 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
                 } else {
                     reduction_term(mut w, m, f, node, reduced)
                 }
-                w.body.push("    sum += $term;\n    }\n")
+                let joined = if is_max { larger_code("total", term) } else { "total + $term" }
+                w.body.push("    total = $joined;\n    }\n")
             }
-            w.body.push("    out[i] = sum;\n")
+            w.body.push("    out[i] = total;\n")
         }
         let buffer = add_kernel(mut m, f.inputs.len(), w, places * chunks, .Elements)
         if chunks == 1 { return buffer }
@@ -226,11 +229,11 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
     }
 }
 
-/// The variable with number `r` of the numbers to add.
+/// The variable with number `r` of the numbers to join.
 priv fn reduction_term(mut w: Writer, m: Module, f: Graph, node: Node, reduced: Vec<u64>) -> str {
     let outer = w.axes.clone()
     let inner = split(mut w, "r", reduced)
-    if node.op is .Sum { axes } {
+    if node.op is .Sum { axes } | .MaxOver { axes } {
         let at: Vec<str> = []
         let used: u64 = 0
         for axis in 0..f.nodes[node.args[0].id].shape.len() {
@@ -287,7 +290,7 @@ priv fn element(mut w: Writer, m: Module, f: Graph, v: Var, at: Vec<str>) -> str
                 }
                 line(mut w, code)
             },
-            .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .MatMul | .Sum { .. } | .Input { .. } => {
+            .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul | .Sum { .. } | .MaxOver { .. } | .Input { .. } => {
                 let args: Vec<str> = []
                 for a in node.args { args.push(element(mut w, m, f, a, at)) }
                 line(mut w, formula(node.op, args))
@@ -309,10 +312,17 @@ priv fn formula(op: Op, args: Vec<str>) -> str {
         .Exp => "precise::exp(${args[0]})",
         .Log => "precise::log(${args[0]})",
         .Tanh => "precise::tanh(${args[0]})",
+        .Sqrt => "precise::sqrt(${args[0]})",
+        .Maximum => larger_code(args[0], args[1]),
+        .Less => "${args[0]} < ${args[1]} ? 1.0f : 0.0f",
+        .Select => "${args[0]} != 0.0f ? ${args[1]} : ${args[2]}",
         // These always have a buffer or their own code. The bad name makes Metal refuse the source.
-        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
+        .Input { .. } | .Const { .. } | .MatMul | .Sum { .. } | .MaxOver { .. } | .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } => "node_without_buffer",
     }
 }
+
+/// The same rule as `larger` in the interpreter.
+priv fn larger_code(x: str, y: str) -> str { "$x > $y || isnan($x) ? $x : $y" }
 
 priv fn line(mut w: Writer, code: str) -> str {
     let name = "v${w.lines}"

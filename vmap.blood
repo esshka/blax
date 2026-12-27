@@ -51,7 +51,7 @@ priv fn widen(mut b: Builder, x: Var, size: u64) -> Var {
 priv fn emit_wide(mut b: Builder, op: Op, args: Vec<Var>, size: u64) -> Var {
     match op {
         // ponytail: `matmul` copies a shared matrix for each example, merge the batch axis into the rows if it gets slow
-        .Input { .. } | .Const { .. } | .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .MatMul => {
+        .Input { .. } | .Const { .. } | .Add | .Sub | .Mul | .Div | .Neg | .Exp | .Log | .Tanh | .Sqrt | .Maximum | .Less | .Select | .MatMul => {
             emit(mut b, op.clone(), args.clone())
         },
         .Transpose { perm } => b.transpose(args[0], prepend(0, [p + 1 for p in perm])),
@@ -65,5 +65,6 @@ priv fn emit_wide(mut b: Builder, op: Op, args: Vec<Var>, size: u64) -> Var {
             b.broadcast(x, prepend(size, shape))
         },
         .Sum { axes } => b.sum_axes(args[0], [axis + 1 for axis in axes]),
+        .MaxOver { axes } => b.max_axes(args[0], [axis + 1 for axis in axes]),
     }
 }

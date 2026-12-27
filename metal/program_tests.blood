@@ -45,7 +45,7 @@ priv fn random_loss(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
             let a = pool[pool.len() - 1]
             let c = pool[t.pick(pool.len())]
             let two = g.scalar(2.0)
-            let next = match t.pick(12) {
+            let next = match t.pick(17) {
                 0 => g.add(a, c),
                 1 => g.sub(c, a),
                 2 => g.mul(a, c),
@@ -54,6 +54,11 @@ priv fn random_loss(mut t: std.Tape) -> blax.Graph fails { blax.Error } {
                 5 => g.exp(g.tanh(a)),
                 6 => g.log(g.add(two, g.tanh(a))),
                 7 => g.transpose(g.reshape(a, [3, 2]), [1, 0]),
+                12 => g.relu(a),
+                13 => g.maximum(a, c),
+                14 => g.select(g.less(c, g.scalar(0.1)), a, g.neg(c)),
+                15 => g.sqrt(g.add(two, g.tanh(a))),
+                16 => g.sub(c, g.max_axes(a, [0])),
                 8 => g.matmul(g.matmul(a, g.transpose(c, [1, 0])), c),
                 9 => g.mul(c, g.sum_axes(a, [0])),
                 10 => g.sub(c, g.reshape(g.sum_axes(a, [1]), [2, 1])),
@@ -167,5 +172,23 @@ test "rows with spare places keep their values in all operations" {
         let x = [(i * 37 % 101).to_f64() / 101.0 for i in 0..335]
         let y = [(i * 53 % 97).to_f64() / 97.0 for i in 0..67]
         assert agrees(f, [blax.Tensor.new([5, 67], x)?, blax.Tensor.new([67], y)?])?
+    }
+}
+
+test "the GPU agrees on comparisons and maxima with limits, NaN and long axes" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let x = g.input([6])
+            let y = g.input([6])
+            let long = g.input([3, 5000])
+            [
+                g.maximum(x, y), g.maximum(y, x), g.less(x, y), g.select(x, y, g.scalar(7.0)), g.relu(x), g.sqrt(x),
+                g.max_axes(x, [0]), g.max_axes(long, [0]), g.max_axes(long, [1]), g.max_axes(long, [0, 1]), g.max_axes(g.input([2, 0]), [1]),
+            ]
+        }?
+        let x = blax.Tensor.new([6], [0.0, -1.0, std.f64.NAN, std.f64.INFINITY, 2.0, std.f64.NEG_INFINITY])?
+        let y = blax.Tensor.new([6], [0.0, 3.0, 1.0, 5.0, std.f64.NAN, -4.0])?
+        let long = blax.Tensor.new([3, 5000], [(i * 37 % 10_007).to_f64() - 20_000.0 for i in 0..15_000])?
+        assert agrees(f, [x, y, long, blax.Tensor.new([2, 0], [])?])?
     }
 }

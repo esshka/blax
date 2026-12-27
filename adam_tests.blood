@@ -1,0 +1,38 @@
+namespace blax
+
+test "adam equals the formulas of the paper for ten steps" {
+    // The loss is (w - 3)² · x, so the derivative is 2 · (w - 3) · x.
+    let loss = trace { mut g =>
+        let miss = g.sub(g.input([]), g.scalar(3.0))
+        [g.mul(g.mul(miss, miss), g.input([]))]
+    }?
+    let step = loss.adam(1, Adam { rate: 0.1 })?
+    let state = adam_start([Tensor.scalar(1.0)])
+    assert state.len() == 4
+    let w: f64 = 1.0
+    let m: f64 = 0.0
+    let v: f64 = 0.0
+    let power1: f64 = 1.0
+    let power2: f64 = 1.0
+    for _ in 0..10 {
+        let before = (w - 3.0) * (w - 3.0) * 2.0
+        let d = 2.0 * (w - 3.0) * 2.0
+        m = 0.9 * m + 0.1 * d
+        v = 0.999 * v + 0.001 * d * d
+        power1 *= 0.9
+        power2 *= 0.999
+        w -= 0.1 * (m / (1.0 - power1)) / ((v / (1.0 - power2)).sqrt() + 0.00000001)
+        let inputs = state.clone()
+        inputs.push(Tensor.scalar(2.0))
+        let out = step.eval(inputs)?
+        assert (out[4].data[0] - before).abs() < 0.000000001
+        state = out[0..4].to_vec()
+        assert (state[0].data[0] - w).abs() < 0.000000001
+    }
+    assert state[3] == Tensor.scalar(10.0)
+}
+
+test "adam refuses more parameters than inputs" {
+    let loss = trace { mut g => [g.sum(g.input([2]))] }?
+    assert (try loss.adam(2, Adam {})).err() == .Some(.NoInput { index: 2, inputs: 1 })
+}

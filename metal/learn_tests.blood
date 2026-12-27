@@ -67,3 +67,50 @@ test "a loop gives the same numbers as single runs" {
         assert l.read(3)? == loss
     }
 }
+
+/// The class of a point is the ring where it lies. The loss is the mean cross-entropy.
+priv fn ring_loss() -> blax.Graph fails { blax.Error } {
+    blax.trace { mut g =>
+        let w1 = g.input([2, 32])
+        let b1 = g.input([32])
+        let w2 = g.input([32, 3])
+        let b2 = g.input([3])
+        let h = g.relu(g.add(g.matmul(g.input([96, 2]), w1), b1))
+        let y = g.add(g.matmul(h, w2), b2)
+        // The largest number leaves the exponents first, so that they cannot overflow.
+        let centered = g.sub(y, g.reshape(g.max_axes(y, [1]), [96, 1]))
+        let total = g.log(g.sum_axes(g.exp(centered), [1]))
+        let chosen = g.sum_axes(g.mul(centered, g.input([96, 3])), [1])
+        [g.div(g.sum(g.sub(total, chosen)), g.scalar(96.0))]
+    }?
+}
+
+test "a relu network learns three classes with Adam on the GPU" {
+    provide { Sys } {
+        let r = std.rand.seeded(7)
+        let points: Vec<f64> = []
+        let classes: Vec<f64> = []
+        for i in 0..96 {
+            let angle = r.unit() * std.f64.TAU
+            let radius = (i % 3).to_f64() + 0.5
+            points.push(radius * angle.cos())
+            points.push(radius * angle.sin())
+            for k in 0..3 { classes.push(if k == i % 3 { 1.0 } else { 0.0 }) }
+        }
+        let state = blax.adam_start([
+            blax.Tensor.new([2, 32], [r.normal() for _ in 0..64])?,
+            blax.Tensor.new([32], Vec.filled(32, 0.0))?,
+            blax.Tensor.new([32, 3], [r.normal() * 0.2 for _ in 0..96])?,
+            blax.Tensor.new([3], Vec.filled(3, 0.0))?,
+        ])
+        let carry = state.len()
+        state.push(blax.Tensor.new([96, 2], points)?)
+        state.push(blax.Tensor.new([96, 3], classes)?)
+        let l = Loop.open(ring_loss()?.adam(4, blax.Adam { rate: 0.01 })?, state, carry)?
+        defer Loop.close(move l)
+        l.run(1)?
+        assert l.read(carry)?.data()[0] > 0.5
+        l.run(500)?
+        assert l.read(carry)?.data()[0] < 0.05
+    }
+}

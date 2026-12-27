@@ -24,3 +24,10 @@ test "grad needs one scalar output" {
     let f = trace { mut g => [g.input([2])] }?
     assert (try f.grad()).err() == .Some(.NotScalar { outputs: [[2]] })
 }
+
+test "the derivative of relu at 0 is 0, and equal maxima share it" {
+    let f = trace { mut g => [g.sum(g.relu(g.input([3])))] }?
+    assert f.grad()?.eval([Tensor.new([3], [-1.0, 0.0, 2.0])?])? == [Tensor.new([3], [0.0, 0.0, 1.0])?]
+    let top = trace { mut g => [g.max_axes(g.input([4]), [0])] }?
+    assert top.grad()?.eval([Tensor.new([4], [5.0, 1.0, 5.0, 2.0])?])? == [Tensor.new([4], [0.5, 0.0, 0.5, 0.0])?]
+}

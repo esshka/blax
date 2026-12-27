@@ -53,6 +53,18 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
             let one = b.scalar(1.0)
             [b.mul(ct, b.sub(one, b.mul(out, out)))]
         },
+        .Sqrt => [b.div(ct, b.mul(b.scalar(2.0), out))],
+        .Maximum => {
+            let is_first = b.less(node.args[1], node.args[0])
+            let zero = b.scalar(0.0)
+            [b.select(is_first, ct, zero), b.select(is_first, zero, ct)]
+        },
+        // A step has no slope.
+        .Less => [],
+        .Select => {
+            let zero = b.scalar(0.0)
+            [zeros(mut b, node.shape), b.select(node.args[0], ct, zero), b.select(node.args[0], zero, ct)]
+        },
         .MatMul => {
             let xt = flip(mut b, node.args[0])
             let yt = flip(mut b, node.args[1])
@@ -76,12 +88,29 @@ priv fn pull_back(mut b: Builder, node: Node, out: Var, ct: Var) -> Vec<Var> {
         },
         .Sum { axes } => {
             let from = b.shape(node.args[0])
-            let kept = from.clone()
-            for axis in axes { kept[axis] = 1 }
-            let tall = b.reshape(ct, kept)
-            [b.broadcast(tall, from)]
+            [stretch(mut b, ct, from, axes)]
+        },
+        .MaxOver { axes } => {
+            // Equal largest numbers share the derivative.
+            let from = b.shape(node.args[0])
+            let top = stretch(mut b, out, from, axes)
+            let is_less = b.less(node.args[0], top)
+            let zero = b.scalar(0.0)
+            let hits = b.select(is_less, zero, b.scalar(1.0))
+            let ties = b.sum_axes(hits, axes.clone())
+            let share = b.div(ct, ties)
+            let wide = stretch(mut b, share, from, axes)
+            [b.select(is_less, zero, wide)]
         },
     }
+}
+
+/// Puts back the `axes` that a reduction removed, with equal numbers along them.
+priv fn stretch(mut b: Builder, x: Var, shape: Vec<u64>, axes: Vec<u64>) -> Var {
+    let kept = shape.clone()
+    for axis in axes { kept[axis] = 1 }
+    let tall = b.reshape(x, kept)
+    b.broadcast(tall, shape.clone())
 }
 
 /// Swaps the last two axes.

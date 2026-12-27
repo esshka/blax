@@ -49,3 +49,17 @@ test "eval refuses a wrong input" {
     assert (try f.eval([Tensor.scalar(1.0)])).err() == .Some(.InputShape { index: 0, expected: [2], actual: [] })
     assert (try Tensor.new([2], [1.0])).err() == .Some(.DataLength { expected: 2, actual: 1 })
 }
+
+test "comparisons, select and maxima on known numbers" {
+    let f = trace { mut g =>
+        let x = g.input([2, 3])
+        let two = g.scalar(2.0)
+        [g.less(x, two), g.select(g.less(x, two), x, two), g.max_axes(x, [0]), g.max_axes(x, [1]), g.maximum(x, two)]
+    }?
+    let y = f.eval([Tensor.new([2, 3], [1.0, 5.0, 2.0, 4.0, 0.0, -3.0])?])?
+    assert y[0] == Tensor.new([2, 3], [1.0, 0.0, 0.0, 0.0, 1.0, 1.0])?
+    assert y[1] == Tensor.new([2, 3], [1.0, 2.0, 2.0, 2.0, 0.0, -3.0])?
+    assert y[2] == Tensor.new([3], [4.0, 5.0, 2.0])?
+    assert y[3] == Tensor.new([2], [5.0, 4.0])?
+    assert y[4] == Tensor.new([2, 3], [2.0, 5.0, 2.0, 4.0, 2.0, 2.0])?
+}

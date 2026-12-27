@@ -28,6 +28,25 @@ pub fn Builder.log(mut b: Builder, x: Var) -> Var { emit(mut b, .Log, [x]) }
 
 pub fn Builder.tanh(mut b: Builder, x: Var) -> Var { emit(mut b, .Tanh, [x]) }
 
+pub fn Builder.sqrt(mut b: Builder, x: Var) -> Var { emit(mut b, .Sqrt, [x]) }
+
+pub fn Builder.maximum(mut b: Builder, x: Var, y: Var) -> Var { binary(mut b, .Maximum, x, y) }
+
+/// 1 where `x` is less than `y`, and 0 elsewhere.
+pub fn Builder.less(mut b: Builder, x: Var, y: Var) -> Var { binary(mut b, .Less, x, y) }
+
+/// `x` where `condition` is not 0, and `y` elsewhere.
+pub fn Builder.select(mut b: Builder, condition: Var, x: Var, y: Var) -> Var {
+    let shape = joint_shape(joint_shape(b.shape(condition), b.shape(x)), b.shape(y))
+    let wide_condition = b.broadcast(condition, shape.clone())
+    let wide_x = b.broadcast(x, shape.clone())
+    let wide_y = b.broadcast(y, shape)
+    emit(mut b, .Select, [wide_condition, wide_x, wide_y])
+}
+
+/// The derivative at 0 is 0.
+pub fn Builder.relu(mut b: Builder, x: Var) -> Var { b.maximum(x, b.scalar(0.0)) }
+
 pub fn Builder.transpose(mut b: Builder, x: Var, move perm: Vec<u64>) -> Var { emit(mut b, .Transpose { perm }, [x]) }
 
 pub fn Builder.reshape(mut b: Builder, x: Var, move shape: Vec<u64>) -> Var {
@@ -47,6 +66,11 @@ pub fn Builder.sum(mut b: Builder, x: Var) -> Var {
 /// Removes `axes`, which must increase.
 pub fn Builder.sum_axes(mut b: Builder, x: Var, move axes: Vec<u64>) -> Var {
     if axes.is_empty() { x } else { emit(mut b, .Sum { axes }, [x]) }
+}
+
+/// The largest number along `axes`, which must increase. It removes these axes.
+pub fn Builder.max_axes(mut b: Builder, x: Var, move axes: Vec<u64>) -> Var {
+    if axes.is_empty() { x } else { emit(mut b, .MaxOver { axes }, [x]) }
 }
 
 /// A vector on the left is a row, and a vector on the right is a column.
@@ -86,17 +110,21 @@ pub fn Builder.call(mut b: Builder, f: Graph, args: Vec<Var>) -> Vec<Var> {
     [vars[v.id] for v in f.outputs]
 }
 
-/// NumPy rules: align the shapes on the right, then stretch each axis of size 1.
 priv fn binary(mut b: Builder, move op: Op, x: Var, y: Var) -> Var {
-    let sx = b.shape(x)
-    let sy = b.shape(y)
+    let shape = joint_shape(b.shape(x), b.shape(y))
+    let wide_x = b.broadcast(x, shape.clone())
+    let wide_y = b.broadcast(y, shape)
+    emit(mut b, op, [wide_x, wide_y])
+}
+
+/// NumPy rules: align the shapes on the right, then stretch each axis of size 1.
+/// For shapes that do not fit, `Broadcast` reports the error.
+priv fn joint_shape(sx: Vec<u64>, sy: Vec<u64>) -> Vec<u64> {
     let long = if sx.len() >= sy.len() { sx.clone() } else { sy.clone() }
-    let short = if sx.len() >= sy.len() { sy } else { sx }
+    let short = if sx.len() >= sy.len() { sy.clone() } else { sx.clone() }
     let lead = long.len() - short.len()
     for i in 0..short.len() {
         if long[lead + i] == 1 { long[lead + i] = short[i] }
     }
-    let wide_x = b.broadcast(x, long.clone())
-    let wide_y = b.broadcast(y, long)
-    emit(mut b, op, [wide_x, wide_y])
+    long
 }

@@ -7,7 +7,7 @@ priv fn random_body(mut t: std.Tape, mut g: Builder, x: Var, y: Var) -> Var {
         let a = pool[pool.len() - 1]
         let c = pool[t.pick(pool.len())]
         let two = g.scalar(2.0)
-        let next = match t.pick(13) {
+        let next = match t.pick(18) {
             0 => g.add(a, c),
             1 => g.sub(c, a),
             2 => g.mul(a, c),
@@ -20,6 +20,12 @@ priv fn random_body(mut t: std.Tape, mut g: Builder, x: Var, y: Var) -> Var {
             9 => g.mul(c, g.sum_axes(a, [0])),
             10 => g.sub(c, g.reshape(g.sum_axes(a, [1]), [2, 1])),
             11 => g.add(c, g.sum(a)),
+            // The small offsets keep the numbers away from the points without a derivative.
+            12 => g.relu(g.add(a, g.scalar(0.000317))),
+            13 => g.maximum(a, g.add(c, g.scalar(0.000317))),
+            14 => g.select(g.less(c, g.scalar(0.100317)), a, g.neg(c)),
+            15 => g.sqrt(g.add(two, g.tanh(a))),
+            16 => g.sub(c, g.max_axes(g.add(a, g.constant(offsets_table())), [0])),
             // A cycle of three axes is not its own inverse, unlike a swap.
             _ => g.reshape(g.transpose(g.transpose(g.reshape(a, [1, 2, 3]), [1, 2, 0]), [2, 1, 0]), [2, 3]),
         }
@@ -28,6 +34,8 @@ priv fn random_body(mut t: std.Tape, mut g: Builder, x: Var, y: Var) -> Var {
     }
     pool[pool.len() - 1]
 }
+
+priv fn offsets_table() -> Tensor { Tensor { shape: [2, 3], data: [i.to_f64() * 0.000317 for i in 0..6] } }
 
 priv fn random_tensor(mut t: std.Tape, move shape: Vec<u64>) -> Tensor {
     let data = [t.int_span(-1000, 1000).to_f64() / 1000.0 for _ in 0..count(shape)]

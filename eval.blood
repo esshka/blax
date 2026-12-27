@@ -32,6 +32,10 @@ priv fn compute(node: Node, arg: u64 -> view Tensor from { arg }) -> Tensor {
         .Exp => [x.exp() for x in arg(0).data],
         .Log => [x.ln() for x in arg(0).data],
         .Tanh => [x.tanh() for x in arg(0).data],
+        .Sqrt => [x.sqrt() for x in arg(0).data],
+        .Maximum => zip(arg(0), arg(1)) { x, y => larger(x, y) },
+        .Less => zip(arg(0), arg(1)) { x, y => if x < y { 1.0 } else { 0.0 } },
+        .Select => [if arg(0).data[i] != 0.0 { arg(1).data[i] } else { arg(2).data[i] } for i in 0..count(shape)],
         .MatMul => matmul(arg(0), arg(1)),
         .Transpose { perm } => {
             let steps = strides(arg(0).shape)
@@ -48,26 +52,32 @@ priv fn compute(node: Node, arg: u64 -> view Tensor from { arg }) -> Tensor {
             }
             [arg(0).data[o] for o in offsets(shape, wide)]
         },
-        .Sum { axes } => {
-            let steps = strides(shape)
-            let from = arg(0).shape.clone()
-            let kept: Vec<u64> = []
-            let next: u64 = 0
-            for axis in 0..from.len() {
-                if axes.contains(axis) {
-                    kept.push(0)
-                } else {
-                    kept.push(steps[next])
-                    next += 1
-                }
-            }
-            let out: Vec<f64> = Vec.filled(count(shape), 0.0)
-            let to = offsets(from, kept)
-            for i in 0..to.len() { out[to[i]] += arg(0).data[i] }
-            out
-        },
+        .Sum { axes } => fold_axes(arg(0), axes, shape, 0.0) { x, y => x + y },
+        .MaxOver { axes } => fold_axes(arg(0), axes, shape, std.f64.NEG_INFINITY) { x, y => larger(x, y) },
     }
     Tensor { shape, data }
+}
+
+/// The shaders use the same rule, see `Op.Maximum`.
+priv fn larger(x: f64, y: f64) -> f64 { if x > y || x.is_nan() { x } else { y } }
+
+/// Joins the numbers along `axes`. `shape` is the shape without these axes.
+priv fn fold_axes(t: Tensor, axes: Vec<u64>, shape: Vec<u64>, start: f64, join: (f64, f64) -> f64) -> Vec<f64> {
+    let steps = strides(shape)
+    let kept: Vec<u64> = []
+    let next: u64 = 0
+    for axis in 0..t.shape.len() {
+        if axes.contains(axis) {
+            kept.push(0)
+        } else {
+            kept.push(steps[next])
+            next += 1
+        }
+    }
+    let out: Vec<f64> = Vec.filled(count(shape), start)
+    let to = offsets(t.shape, kept)
+    for i in 0..to.len() { out[to[i]] = join(out[to[i]], t.data[i]) }
+    out
 }
 
 priv fn zip(a: Tensor, b: Tensor, f: (f64, f64) -> f64) -> Vec<f64> { [f(a.data[i], b.data[i]) for i in 0..a.data.len()] }

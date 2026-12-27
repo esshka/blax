@@ -17,6 +17,13 @@ pub enum Op {
     Exp
     Log
     Tanh
+    Sqrt
+    /// NaN wins. For equal numbers it is the second argument.
+    Maximum
+    /// 1 where the first argument is less, and 0 elsewhere.
+    Less
+    /// The second argument where the first is not 0, and the third elsewhere.
+    Select
     /// On the last two axes. The axes before them are batch axes.
     MatMul
     Transpose { perm: Vec<u64> }
@@ -24,6 +31,8 @@ pub enum Op {
     Broadcast { shape: Vec<u64> }
     /// `axes` must increase.
     Sum { axes: Vec<u64> }
+    /// `axes` must increase. The maximum of nothing is minus infinity.
+    MaxOver { axes: Vec<u64> }
 }
 
 @derive(Show)
@@ -107,8 +116,9 @@ priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
     match op {
         .Input { shape } => .Some(shape.clone()),
         .Const { value } => .Some(value.shape.clone()),
-        .Add | .Sub | .Mul | .Div => if args[0] == args[1] { .Some(args[0].clone()) } else { .None },
-        .Neg | .Exp | .Log | .Tanh => .Some(args[0].clone()),
+        .Add | .Sub | .Mul | .Div | .Maximum | .Less => if args[0] == args[1] { .Some(args[0].clone()) } else { .None },
+        .Neg | .Exp | .Log | .Tanh | .Sqrt => .Some(args[0].clone()),
+        .Select => if args[0] == args[1] && args[1] == args[2] { .Some(args[0].clone()) } else { .None },
         .MatMul => infer_matmul(args[0], args[1]),
         .Transpose { perm } => {
             let rank = args[0].len()
@@ -120,7 +130,7 @@ priv fn infer(op: Op, args: Vec<Vec<u64>>) -> Option<Vec<u64>> {
         },
         .Reshape { shape } => if count(shape) == count(args[0]) { .Some(shape.clone()) } else { .None },
         .Broadcast { shape } => if broadcasts(args[0], shape) { .Some(shape.clone()) } else { .None },
-        .Sum { axes } => {
+        .Sum { axes } | .MaxOver { axes } => {
             for i in 0..axes.len() {
                 if axes[i] >= args[0].len() || (i > 0 && axes[i] <= axes[i - 1]) { return .None }
             }
