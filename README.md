@@ -53,7 +53,7 @@ done
 blood run mnist.main --release
 ```
 
-The MNIST program trains a 784-512-10 network for 5 epochs and gets about 97.5% of the test images right. With convolutions it gets about 98.9%:
+The MNIST program trains a 784-512-10 network for 5 epochs and gets about 97.5% of the test images right. The convolutional network reached 98.95% test accuracy in five epochs.
 
 ```sh
 blood run mnist.main --release -- conv
@@ -94,7 +94,9 @@ bench/run.sh
 | 784-128-10 | 64 | **78 ms** | 117 ms |
 | 784-512-10 | 256 | **43 ms** | 52 ms |
 | 784-2048-10 | 256 | **99 ms** | 114 ms |
-| two convolutions, two pools, two layers | 256 | **557 ms** | 1126 ms |
+| two convolutions, two pools, two layers | 256 | **546 ms** | 1,106 ms |
+
+For the convolutional network, each epoch used 234 full batches of 256 images. Excluding the first epoch of each run, the median epoch took 553.5 ms in blax and 1,127.5 ms in MLX (2.04× faster in blax). After five epochs, test accuracy was 98.95% in blax and 98.86% in MLX in all three runs.
 
 MLX runs with `mx.compile` and `mx.async_eval`, which was its fastest mode here.
 
