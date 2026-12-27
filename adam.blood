@@ -52,7 +52,7 @@ pub fn Graph.adam(loss: Graph, params: u64, options: Adam) -> Graph fails { Erro
         out.push(steps)
         out.push(g.call(loss, args)[0])
         out
-    }?.simplify()?
+    }?.optimize()?
 }
 
 /// `1 - beta ^ steps`

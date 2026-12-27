@@ -1,0 +1,250 @@
+namespace blax
+
+/// The same function with cheaper matrix products, found with the rules of algebra. The rounding of the results can change,
+/// and so can NaN: a product with infinity can go away. All inputs stay.
+pub fn Graph.optimize(graph: Graph) -> Graph fails { Error } {
+    // Nodes without use would count as users.
+    let f = prune(graph)?
+    let uses: Vec<u64> = Vec.filled(f.nodes.len(), 0)
+    for node in f.nodes {
+        for a in node.args { uses[a.id] += 1 }
+    }
+    for v in f.outputs { uses[v.id] += 1 }
+    // Whether the users of a product take its factors in place of its value.
+    let is_open = [n == 1 for n in uses]
+    let best = rewrite(f, is_open)?
+    // For a product with more users, this repeats work, but it can still be cheaper.
+    // ponytail: rewrites the graph once for each such product, compare only their chains if this gets slow
+    let id = f.nodes.len()
+    while id > 0 {
+        id -= 1
+        if !(f.nodes[id].op is .MatMul) || uses[id] < 2 { continue }
+        is_open[id] = true
+        let other = rewrite(f, is_open)?
+        if steps_of(other) < steps_of(best) { best = other } else { is_open[id] = false }
+    }
+    best
+}
+
+/// The number of multiplications in all matrix products. It is `f64`, because it can be larger than `u64`.
+priv fn steps_of(f: Graph) -> f64 {
+    let total: f64 = 0.0
+    for node in f.nodes {
+        if node.op is .MatMul {
+            let x = f.nodes[node.args[0].id].shape
+            total += count(node.shape).to_f64() * x[x.len() - 1].to_f64()
+        }
+    }
+    total
+}
+
+priv fn rewrite(f: Graph, is_open: Vec<bool>) -> Graph fails { Error } {
+    let b = new_builder()
+    let vars: Vec<Var> = []
+    for id in 0..f.nodes.len() {
+        let node = f.nodes[id]
+        let v = match node.op {
+            .Input { shape } => b.input(shape.clone()),
+            .MatMul => multiply_chain(mut b, factors_of(mut b, f, is_open, vars, Var { id })),
+            .Sum { axes } => {
+                if f.nodes[node.args[0].id].op is .MatMul && is_open[node.args[0].id] {
+                    sum_of_product(mut b, factors_of(mut b, f, is_open, vars, node.args[0]), axes)
+                } else {
+                    emit(mut b, node.op.clone(), [vars[node.args[0].id]])
+                }
+            },
+            _ => emit(mut b, node.op.clone(), [vars[a.id] for a in node.args]),
+        }
+        vars.push(v)
+    }
+    // This also removes the products that nothing uses now.
+    finish(move b, [vars[v.id] for v in f.outputs])?.simplify()?
+}
+
+/// No chain gets longer than this, because opened squares of squares would double it each time.
+const MOST_FACTORS: u64 = 64
+
+/// The matrices whose product is `v`. It opens the inner products in `is_open`, also turned ones.
+priv fn factors_of(mut b: Builder, f: Graph, is_open: Vec<bool>, vars: Vec<Var>, v: Var) -> Vec<Var> {
+    let out: Vec<Var> = []
+    // The next factor is at the end. The flag says that the factor is turned.
+    let open: Vec<(Var, bool)> = [(v, false)]
+    while (try open.pop()).ok() is .Some(next) {
+        let (at, is_turned) = next
+        let node = f.nodes[at.id]
+        let has_room = out.len() + open.len() + 2 <= MOST_FACTORS
+        if node.op is .MatMul && (at == v || (is_open[at.id] && has_room)) {
+            // (x · y)ᵀ = yᵀ · xᵀ
+            let (first, last) = if is_turned { (node.args[1], node.args[0]) } else { (node.args[0], node.args[1]) }
+            open.push((last, is_turned))
+            open.push((first, is_turned))
+        } else if node.op is .Transpose { perm } && is_flip(perm) {
+            open.push((node.args[0], !is_turned))
+        } else {
+            out.push(if is_turned { flip(mut b, vars[at.id]) } else { vars[at.id] })
+        }
+    }
+    out
+}
+
+/// Whether `perm` only swaps the last two axes.
+priv fn is_flip(perm: Vec<u64>) -> bool {
+    let rank = perm.len()
+    if rank < 2 { return false }
+    for i in 0..rank - 2 {
+        if perm[i] != i { return false }
+    }
+    perm[rank - 2] == rank - 1
+}
+
+/// Multiplies in the order that needs the fewest steps: the classic matrix chain problem.
+priv fn multiply_chain(mut b: Builder, factors: Vec<Var>) -> Var {
+    let n = factors.len()
+    if b.error is .Some(_) { return factors[0] }
+    // Factor `i` has `sizes[i]` rows and `sizes[i + 1]` columns.
+    let sizes = [b.nodes[v.id].shape[b.nodes[v.id].shape.len() - 2] for v in factors]
+    let last = b.nodes[factors[n - 1].id].shape
+    sizes.push(last[last.len() - 1])
+    // For the factors `i..=j`: the cost, and the last factor of the left part.
+    let cost: Vec<Vec<f64>> = [Vec.filled(n, 0.0) for _ in 0..n]
+    let cut: Vec<Vec<u64>> = [Vec.filled(n, 0) for _ in 0..n]
+    for length in 1..n {
+        for i in 0..n - length {
+            let j = i + length
+            cost[i][j] = std.f64.INFINITY
+            for k in i..j {
+                // `f64`, because the number of steps can be larger than `u64`.
+                let own = sizes[i].to_f64() * sizes[k + 1].to_f64() * sizes[j + 1].to_f64()
+                let total = cost[i][k] + cost[k + 1][j] + own
+                if total < cost[i][j] {
+                    cost[i][j] = total
+                    cut[i][j] = k
+                }
+            }
+        }
+    }
+    multiply_part(mut b, factors, cut, 0, n - 1)
+}
+
+priv fn multiply_part(mut b: Builder, factors: Vec<Var>, cut: Vec<Vec<u64>>, i: u64, j: u64) -> Var {
+    if i == j { return factors[i] }
+    let k = cut[i][j]
+    let x = multiply_part(mut b, factors, cut, i, k)
+    let y = multiply_part(mut b, factors, cut, k + 1, j)
+    multiply(mut b, x, y)
+}
+
+/// The sum of all numbers of x · y is (the sum of the rows of x) · (the sum of the columns of y).
+priv fn sum_of_product(mut b: Builder, factors: Vec<Var>, axes: Vec<u64>) -> Var {
+    let rank = b.shape(factors[0]).len()
+    let ends = factors.clone()
+    let last = ends.len() - 1
+    if axes.contains(rank - 2) { ends[0] = sum_kept(mut b, ends[0], rank - 2) }
+    if axes.contains(rank - 1) { ends[last] = sum_kept(mut b, ends[last], rank - 1) }
+    let out = multiply_chain(mut b, ends)
+    // These axes have the size 1 now, or are batch axes that still need the sum.
+    b.sum_axes(out, axes.clone())
+}
+
+/// The sum along `axis`, which stays with the size 1.
+priv fn sum_kept(mut b: Builder, x: Var, axis: u64) -> Var {
+    let shape = b.shape(x)
+    shape[axis] = 1
+    let sum = b.sum_axes(x, [axis])
+    b.reshape(sum, shape)
+}
+
+/// One product, without the matrix product when an operand has a simple form.
+priv fn multiply(mut b: Builder, x: Var, y: Var) -> Var {
+    let shape = b.shape(x)
+    let rank = shape.len()
+    let wide = b.shape(y)
+    shape[rank - 1] = wide[rank - 1]
+    // Equal columns of y or equal rows of x give equal columns or rows: calculate one.
+    if narrow(mut b, y, rank - 1) is .Some(one) {
+        let part = multiply(mut b, x, one)
+        return b.broadcast(part, shape)
+    }
+    if narrow(mut b, x, rank - 2) is .Some(one) {
+        let part = multiply(mut b, one, y)
+        return b.broadcast(part, shape)
+    }
+    // Equal rows of y or equal columns of x leave the sum: Σ x · y = (Σ x) · y.
+    if narrow(mut b, y, rank - 2) is .Some(one) {
+        let sum = sum_kept(mut b, x, rank - 1)
+        return b.mul(sum, one)
+    }
+    if narrow(mut b, x, rank - 1) is .Some(one) {
+        let sum = sum_kept(mut b, y, rank - 2)
+        return b.mul(one, sum)
+    }
+    if diagonal_of(mut b, y) is .Some(d) { return b.mul(x, d) }
+    if diagonal_of(mut b, x) is .Some(d) {
+        let n = b.shape(d)[0]
+        return b.mul(b.reshape(d, [n, 1]), y)
+    }
+    emit(mut b, .MatMul, [x, y])
+}
+
+/// When all numbers along `axis` are equal: the same value with the size 1 there.
+priv fn narrow(mut b: Builder, v: Var, axis: u64) -> Option<Var> {
+    let node = b.nodes[v.id].clone()
+    if node.shape[axis] <= 1 { return .None }
+    let shape = node.shape.clone()
+    shape[axis] = 1
+    match node.op {
+        .Broadcast { .. } => {
+            let from = b.shape(node.args[0])
+            let lead = shape.len() - from.len()
+            if axis >= lead && from[axis - lead] != 1 { return .None }
+            .Some(b.broadcast(node.args[0], shape))
+        },
+        .Transpose { perm } => {
+            let inner = narrow(mut b, node.args[0], perm[axis])?
+            .Some(b.transpose(inner, perm.clone()))
+        },
+        .Const { value } => {
+            if !is_uniform(value) || value.data.is_empty() { return .None }
+            .Some(b.constant(Tensor { shape: shape.clone(), data: Vec.filled(count(shape), value.data[0]) }))
+        },
+        _ => .None,
+    }
+}
+
+/// The numbers on the diagonal, as a vector, when a square matrix is zero elsewhere.
+priv fn diagonal_of(mut b: Builder, v: Var) -> Option<Var> {
+    if constant_diagonal(b, v) is .Some(d) { return .Some(b.constant(d.clone())) }
+    let node = b.nodes[v.id].clone()
+    if !(node.op is .Mul) || node.shape.len() != 2 { return .None }
+    // A diagonal matrix from a vector: `v * identity`.
+    for k in 0..2 {
+        let .Some(d) = constant_diagonal(b, node.args[k]) else { continue }
+        let other = narrow(mut b, node.args[1 - k], 0) ?? narrow(mut b, node.args[1 - k], 1)?
+        let line = b.reshape(other, [node.shape[0]])
+        return .Some(b.mul(b.constant(d.clone()), line))
+    }
+    .None
+}
+
+priv fn constant_diagonal(b: Builder, v: Var) -> Option<Tensor> {
+    let node = b.nodes[v.id]
+    let rank = node.shape.len()
+    let n = node.shape[rank - 1]
+    if node.shape[rank - 2] != n || n <= 1 { return .None }
+    match node.op {
+        .Const { value } => {
+            if rank != 2 { return .None }
+            for i in 0..value.data.len() {
+                if i % (n + 1) != 0 && value.data[i] != 0.0 { return .None }
+            }
+            .Some(Tensor { shape: [n], data: [value.data[i * (n + 1)] for i in 0..n] })
+        },
+        .Broadcast { .. } => {
+            let from = b.nodes[node.args[0].id].shape
+            if from.len() < 2 || from[from.len() - 1] != n || from[from.len() - 2] != n { return .None }
+            constant_diagonal(b, node.args[0])
+        },
+        .Transpose { perm } => if is_flip(perm) { constant_diagonal(b, node.args[0]) } else { .None },
+        _ => .None,
+    }
+}

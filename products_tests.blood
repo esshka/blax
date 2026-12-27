@@ -1,0 +1,132 @@
+namespace blax
+
+priv fn counted(move shape: Vec<u64>) -> Tensor {
+    let data = [((i * 7919 + 3) % 23).to_f64() / 11.0 - 1.0 for i in 0..count(shape)]
+    Tensor { shape, data }
+}
+
+/// Checks the values, and returns the steps before and after.
+priv fn check_steps(f: Graph) -> (f64, f64) fails { Error } {
+    let o = f.optimize()?
+    let inputs = [counted(s.clone()) for s in f.input_shapes()]
+    let before = f.eval(inputs.clone())?
+    let after = o.eval(inputs)?
+    for i in 0..before.len() { assert close(after[i], before[i], 0.0000001) }
+    (steps_of(f), steps_of(o))
+}
+
+test "a chain gets its cheapest order, also through turns" {
+    let chain = trace { mut g => [g.matmul(g.matmul(g.input([50, 2]), g.input([2, 50])), g.input([50, 3]))] }?
+    assert check_steps(chain)? == (12_500.0, 600.0)
+    let turned = trace { mut g =>
+        let xy = g.matmul(g.input([50, 2]), g.input([2, 50]))
+        [g.matmul(g.transpose(xy, [1, 0]), g.input([50, 3]))]
+    }?
+    assert check_steps(turned)? == (12_500.0, 600.0)
+}
+
+test "a product with two users opens only when this is cheaper" {
+    let cheaper = trace { mut g =>
+        let xy = g.matmul(g.input([50, 2]), g.input([2, 50]))
+        [xy, g.matmul(xy, g.input([50, 3]))]
+    }?
+    assert check_steps(cheaper)? == (12_500.0, 5600.0)
+    let dearer = trace { mut g =>
+        let xy = g.matmul(g.input([4, 50]), g.input([50, 4]))
+        [g.matmul(xy, g.input([4, 5])), g.matmul(xy, g.input([4, 6]))]
+    }?
+    assert check_steps(dearer)? == (976.0, 976.0)
+}
+
+test "opened squares of squares stay short" {
+    let f = trace { mut g =>
+        let x = g.input([2, 2])
+        for _ in 0..12 { x = g.matmul(x, x) }
+        [x]
+    }?
+    assert check_steps(f)? == (96.0, 96.0)
+}
+
+test "the sum of a product needs no large product" {
+    let all = trace { mut g => [g.sum(g.matmul(g.input([40, 30]), g.input([30, 20])))] }?
+    assert check_steps(all)? == (24_000.0, 30.0)
+    let rows = trace { mut g => [g.sum_axes(g.matmul(g.input([5, 40, 30]), g.input([5, 30, 20])), [0, 1])] }?
+    assert check_steps(rows)? == (120_000.0, 3000.0)
+}
+
+test "simple matrices need no product at all" {
+    let diagonal: Vec<f64> = [if i % 5 == 0 { i.to_f64() + 1.0 } else { 0.0 } for i in 0..16]
+    let identity: Vec<f64> = [if i % 5 == 0 { 1.0 } else { 0.0 } for i in 0..16]
+    let f = trace { mut g =>
+        let x = g.input([3, 4])
+        let v = g.input([4])
+        let d = g.constant(Tensor { shape: [4, 4], data: diagonal.clone() })
+        let one = g.constant(Tensor { shape: [4, 4], data: identity.clone() })
+        let almost = g.constant(Tensor { shape: [4, 4], data: [if i == 7 { 2.0 } else { identity[i] } for i in 0..16] })
+        let ones = g.constant(Tensor { shape: [4, 6], data: Vec.filled(24, 1.0) })
+        [
+            g.matmul(x, almost), g.matmul(x, d), g.matmul(d, g.input([4, 2])), g.matmul(x, one), g.matmul(x, g.mul(v, one)), g.matmul(x, ones),
+            g.matmul(g.broadcast(v, [3, 4]), g.input([4, 5])), g.matmul(x, g.broadcast(v, [4, 4])),
+        ]
+    }?
+    // The first matrix is not quite diagonal: 48 steps. The two products with a stretched vector keep one row or one column: 20.
+    let almost_steps = 48.0
+    assert check_steps(f)? == (almost_steps + 356.0, almost_steps + 20.0)
+    assert f.optimize()?.nodes[f.optimize()?.outputs[3].id].op is .Input
+}
+
+/// A product of 2 to 5 random matrices, some with a simple form, and then sometimes a sum.
+priv fn random_chain(mut t: std.Tape) -> Graph fails { Error } {
+    trace { mut g =>
+        let batch = t.uint_span(1, 2)
+        let rows = t.uint_span(1, 5)
+        let product = g.input([batch, rows, rows])
+        for _ in 0..t.uint_span(1, 4) {
+            let cols = t.uint_span(1, 5)
+            let flat: Vec<u64> = [batch, rows, cols]
+            let identity: Vec<f64> = [if i % (rows + 1) == 0 { 0.5 } else { 0.0 } for i in 0..rows * rows]
+            let next = match t.pick(8) {
+                0 => g.transpose(g.input([batch, cols, rows]), [0, 2, 1]),
+                1 => g.broadcast(g.input([batch, 1, cols]), flat.clone()),
+                2 => g.broadcast(g.input([batch, rows, 1]), flat.clone()),
+                3 => g.broadcast(g.input([]), flat.clone()),
+                4 => g.broadcast(g.constant(Tensor { shape: [rows, rows], data: identity }), [batch, rows, rows]),
+                5 => g.broadcast(g.mul(g.input([rows]), g.constant(Tensor { shape: [rows, rows], data: identity })), [batch, rows, rows]),
+                6 => g.broadcast(g.mul(g.input([rows, 1]), g.constant(Tensor { shape: [rows, rows], data: identity })), [batch, rows, rows]),
+                _ => g.input(flat.clone()),
+            }
+            product = g.matmul(product, next)
+            rows = g.shape(product)[2]
+            if t.bool() { product = g.transpose(g.transpose(product, [0, 2, 1]), [0, 2, 1]) }
+        }
+        [match t.pick(5) {
+            0 => g.sum(product),
+            1 => g.sum_axes(product, [1]),
+            2 => g.sum_axes(product, [0, 2]),
+            _ => product,
+        }]
+    }?
+}
+
+priv fn chain_agrees(mut t: std.Tape) -> bool fails { Error } {
+    let f = random_chain(mut t)?
+    let o = f.optimize()?
+    let inputs = [random_tensor(mut t, s.clone()) for s in f.input_shapes()]
+    close(o.eval(inputs.clone())?[0], f.eval(inputs)?[0], 0.000000001) && steps_of(o) <= steps_of(f)
+}
+
+test "optimize keeps the values of random chains, and never adds steps" {
+    verify.property(seed: 6, trials: 500) { mut t => chain_agrees(mut t) ?? false }
+}
+
+priv fn grad_optimize_agrees(mut t: std.Tape) -> bool fails { Error } {
+    let f = random_loss(mut t)?.grad()?
+    let inputs: Vec<Tensor> = [random_tensor(mut t, [2, 3]), random_tensor(mut t, [2, 3])]
+    let exact = f.eval(inputs.clone())?
+    let fast = f.optimize()?.eval(inputs)?
+    close(fast[0], exact[0], 0.000001) && close(fast[1], exact[1], 0.000001)
+}
+
+test "optimize keeps the values of random gradient graphs" {
+    verify.property(seed: 7, trials: 200) { mut t => grad_optimize_agrees(mut t) ?? false }
+}
