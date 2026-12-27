@@ -9,9 +9,9 @@ priv struct Case { batch: u64, rows: u64, inner: u64, cols: u64, left: Layout, r
 priv fn draw_case(mut t: std.Tape) -> Case {
     Case {
         batch: t.uint_span(1, 3),
-        rows: t.uint_span(1, 70),
-        inner: t.uint_span(1, 40),
-        cols: t.uint_span(1, 70),
+        rows: t.uint_span(1, 80),
+        inner: t.uint_span(1, 80),
+        cols: t.uint_span(1, 80),
         left: t.draw<Layout>(),
         right: t.draw<Layout>(),
     }

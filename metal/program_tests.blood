@@ -151,3 +151,21 @@ test "a sum of nothing is zero, and infinity stays infinity" {
         assert agrees(f, [blax.Tensor.new([2, 0], [])?, blax.Tensor.new([0, 3], [])?, limits])?
     }
 }
+
+test "rows with spare places keep their values in all operations" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let x = g.input([5, 67])
+            let y = g.input([67])
+            let turned = g.transpose(x, [1, 0])
+            let flat = g.reshape(g.tanh(x), [335])
+            [
+                x, g.add(x, y), g.neg(turned), flat, g.reshape(g.exp(flat), [67, 5]), g.sum_axes(x, [0]), g.sum_axes(x, [1]),
+                g.sum(x), g.reshape(g.neg(x), [1, 5, 67]), g.sum_axes(g.broadcast(x, [3, 5, 67]), [1]), g.matmul(x, turned),
+            ]
+        }?
+        let x = [(i * 37 % 101).to_f64() / 101.0 for i in 0..335]
+        let y = [(i * 53 % 97).to_f64() / 97.0 for i in 0..67]
+        assert agrees(f, [blax.Tensor.new([5, 67], x)?, blax.Tensor.new([67], y)?])?
+    }
+}

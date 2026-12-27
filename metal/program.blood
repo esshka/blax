@@ -84,7 +84,7 @@ priv fn load(p: Program, inputs: Vec<blax.Tensor>) -> Vec<Obj> needs { Sys } fai
     let buffers: Vec<Obj> = []
     errdefer release_all(buffers)
     for t in inputs {
-        buffers.push(new_buffer(p.device.obj, t.data().len())?)
+        buffers.push(new_buffer(p.device.obj, size_of(blax.in_memory(t.shape().to_vec())))?)
         write(buffers[buffers.len() - 1], t)?
     }
     for kernel in p.shader.kernels { buffers.push(new_buffer(p.device.obj, kernel.size)?) }
@@ -127,15 +127,37 @@ priv fn encode(p: Program, encoder: Obj, buffers: Vec<Obj>) needs { Sys } {
 }
 
 priv fn write(buffer: Obj, t: blax.Tensor) needs { Sys } fails { Error } {
-    Sys.narrow(t.data(), 1, address(buffer)?, 1, t.data().len())
+    let to = address(buffer)?
+    let rows = rows_of(t.shape().to_vec())
+    for r in 0..rows.count {
+        Sys.narrow(t.data()[r * rows.length..(r + 1) * rows.length], 1, row_at(to, r * rows.step), 1, rows.length)
+    }
 }
 
 priv fn read(buffer: Obj, shape: Vec<u64>) -> blax.Tensor needs { Sys } fails { blax.Error, Error } {
-    let size = size_of(shape)
-    let values: Vec<f64> = Vec.filled(size, 0.0)
-    Sys.widen(address(buffer)?, 1, mut values, 1, size)
+    let values: Vec<f64> = Vec.filled(size_of(shape), 0.0)
+    let from = address(buffer)?
+    let rows = rows_of(shape)
+    for r in 0..rows.count {
+        Sys.widen(row_at(from, r * rows.step), 1, mut values.items.slice_mut(r * rows.length, (r + 1) * rows.length), 1, rows.length)
+    }
     blax.Tensor.new(shape.clone(), values)?
 }
+
+@derive(Copy)
+priv struct Rows { count: u64, length: u64, step: u64 }
+
+/// The parts of a tensor that have no spare places between them.
+priv fn rows_of(shape: Vec<u64>) -> Rows {
+    let size = size_of(shape)
+    let wide = blax.in_memory(shape)
+    if wide == shape || size == 0 { return Rows { count: 1, length: size, step: size } }
+    let length = shape[shape.len() - 1]
+    Rows { count: size / length, length, step: wide[wide.len() - 1] }
+}
+
+/// The address of number `index`. The caller keeps it inside the buffer.
+priv fn row_at(start: Obj, index: u64) -> Obj { Obj { raw: start.raw + index * 4 } }
 
 priv fn new_buffer(device: Obj, items: u64) -> Obj needs { Sys } fails { Error } {
     // Metal refuses a buffer of zero bytes.

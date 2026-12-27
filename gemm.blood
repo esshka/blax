@@ -117,11 +117,11 @@ priv fn is_loadable(steps: Vec<u64>, rows: u64, cols: u64) -> bool {
     rows < BLOCK || cols < BLOCK || (col == 1 && row >= BLOCK) || (row == 1 && col >= BLOCK)
 }
 
-/// The row-major layout of a node with its own buffer.
-priv fn whole(f: Graph, v: Var) -> Strided { Strided { base: v, steps: dense(f.nodes[v.id].shape) } }
+/// The layout of a node with its own buffer.
+priv fn whole(f: Graph, v: Var) -> Strided { Strided { base: v, steps: memory_steps(f.nodes[v.id].shape) } }
 
-priv fn dense(shape: Vec<u64>) -> Vec<u64> {
-    let steps = strides(shape)
+priv fn memory_steps(shape: Vec<u64>) -> Vec<u64> {
+    let steps = strides(in_memory(shape))
     [if shape[i] == 1 { 0 } else { steps[i] } for i in 0..shape.len()]
 }
 
@@ -141,7 +141,8 @@ priv fn strided(f: Graph, v: Var) -> Option<Strided> {
         .Reshape { shape } => {
             let from = strided(f, node.args[0])?
             let old = f.nodes[node.args[0].id].shape
-            if from.steps == dense(old) { return .Some(Strided { base: from.base, steps: dense(shape) }) }
+            let has_no_spares = in_memory(old) == old && in_memory(shape) == shape
+            if has_no_spares && from.steps == memory_steps(old) { return .Some(Strided { base: from.base, steps: memory_steps(shape) }) }
             // Without order in memory, only axes of size 1 can come and go.
             if [d for d in old if d != 1] != [d for d in shape if d != 1] { return .None }
             let kept = [from.steps[i] for i in 0..old.len() if old[i] != 1]
@@ -163,7 +164,9 @@ priv fn strided(f: Graph, v: Var) -> Option<Strided> {
 
 /// Returns the buffer of the new kernel.
 priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) -> u64 {
-    let size = count(f.nodes[id].shape)
+    let shape = in_memory(f.nodes[id].shape)
+    let size = count(shape)
+    let z_row = shape[shape.len() - 1]
     let tile = tile_for(p)
     let height = tile.down * BLOCK
     let width = tile.across * BLOCK
@@ -175,21 +178,23 @@ priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) -> u64 {
     bind(mut w, left)
     bind(mut w, right)
     if size > 0 {
+        let (x_row, _, y_row, y_col) = matrix_steps(p)
         if !m.source.contains(TILE_SOURCE) { m.source.push(TILE_SOURCE) }
         w.body.push("    uint batch = tile / ${down * across};\n")
         w.body.push("    uint skip_rows = 0;\n    uint skip_cols = 0;\n")
         w.body.push("    uint r0 = tile / $across % $down * $height;\n    uint c0 = tile % $across * $width;\n")
         // Move the last tile back, so that it is whole.
         let last_row = p.rows - height
-        let last_col = p.cols - width
+        // An even step keeps the reads fast. The columns after the end are spare places of `y` and `z`.
+        let last_col = if y_col == 1 && y_row % BLOCK == 0 && z_row % BLOCK == 0 { (p.cols + BLOCK - 1) / BLOCK * BLOCK - width } else { p.cols - width }
         w.body.push("    if (r0 > $last_row) { skip_rows = r0 - $last_row; r0 = $last_row; }\n")
         w.body.push("    if (c0 > $last_col) { skip_cols = c0 - $last_col; c0 = $last_col; }\n")
         let at = split(mut w, "batch", p.batch)
-        let (x_row, _, _, y_col) = matrix_steps(p)
         w.body.push("    device const float* x = b$left + ulong(r0) * $x_row${batch_offset(at, p.left.steps)};\n")
         w.body.push("    device const float* y = b$right + ulong(c0) * $y_col${batch_offset(at, p.right.steps)};\n")
-        w.body.push("    device float* z = out + ulong(batch) * ${p.rows * p.cols} + ulong(r0) * ${p.cols} + c0;\n")
-        w.body.push("    threadgroup float part[${64 * std.num.max(tile.down * tile.across, tile.down + tile.across)}];\n")
+        w.body.push("    device float* z = out + ulong(batch) * ${p.rows * z_row} + ulong(r0) * $z_row + c0;\n")
+        // One block only: more of this memory lets fewer tiles run at the same time.
+        w.body.push("    threadgroup float part[64];\n")
         for i in 0..tile.down {
             for j in 0..tile.across { w.body.push("    simdgroup_float8x8 z$i$j(0.0f);\n") }
         }
@@ -201,20 +206,16 @@ priv fn write_tiles(mut m: Module, f: Graph, id: u64, p: Product) -> u64 {
         w.body.push("    if (skip_rows == 0 && skip_cols == 0) {\n")
         for i in 0..tile.down {
             for j in 0..tile.across {
-                w.body.push("        simdgroup_store(z$i$j, z + ${i * BLOCK * p.cols + j * BLOCK}, ${p.cols});\n")
+                w.body.push("        simdgroup_store(z$i$j, z + ${i * BLOCK * z_row + j * BLOCK}, $z_row);\n")
             }
         }
-        w.body.push("    } else {\n        $BARRIER\n")
-        for i in 0..tile.down {
-            for j in 0..tile.across { w.body.push("        simdgroup_store(z$i$j, part + ${64 * (i * tile.across + j)}, 8);\n") }
-        }
-        w.body.push("        $BARRIER\n")
+        w.body.push("    } else {\n")
         for i in 0..tile.down {
             for j in 0..tile.across {
                 let rows = "max(skip_rows, ${i * BLOCK}u) - ${i * BLOCK}"
                 let cols = "max(skip_cols, ${j * BLOCK}u) - ${j * BLOCK}"
-                let part = "part + ${64 * (i * tile.across + j)}"
-                w.body.push("        copy_out($part, z + ${i * BLOCK * p.cols + j * BLOCK}, ${p.cols}, $rows, $cols, lane);\n")
+                w.body.push("        $BARRIER\n        simdgroup_store(z$i$j, part, 8);\n        $BARRIER\n")
+                w.body.push("        copy_out(part, z + ${i * BLOCK * z_row + j * BLOCK}, $z_row, $rows, $cols, lane);\n")
             }
         }
         w.body.push("    }\n")
@@ -248,16 +249,18 @@ priv fn write_rest(mut w: Writer, p: Product, tile: Tile, from: u64) {
     let (x_row, x_col, y_row, y_col) = matrix_steps(p)
     w.body.push("    {\n")
     for i in 0..tile.down {
-        w.body.push("        copy_in(part + ${64 * i}, x + ${i * BLOCK * x_row + from * x_col}, $x_row, $x_col, 8, $rest, lane);\n")
+        write_part(mut w, "x$i", "x + ${i * BLOCK * x_row + from * x_col}, $x_row, $x_col, 8, $rest")
     }
     for j in 0..tile.across {
-        w.body.push("        copy_in(part + ${64 * (tile.down + j)}, y + ${j * BLOCK * y_col + from * y_row}, $y_row, $y_col, $rest, 8, lane);\n")
+        write_part(mut w, "y$j", "y + ${j * BLOCK * y_col + from * y_row}, $y_row, $y_col, $rest, 8")
     }
-    w.body.push("        $BARRIER\n")
-    for i in 0..tile.down { w.body.push("        simdgroup_float8x8 x$i;\n        simdgroup_load(x$i, part + ${64 * i}, 8);\n") }
-    for j in 0..tile.across { w.body.push("        simdgroup_float8x8 y$j;\n        simdgroup_load(y$j, part + ${64 * (tile.down + j)}, 8);\n") }
     write_products(mut w, tile)
     w.body.push("    }\n")
+}
+
+priv fn write_part(mut w: Writer, name: str, source: str) {
+    w.body.push("        $BARRIER\n        copy_in(part, $source, lane);\n        $BARRIER\n")
+    w.body.push("        simdgroup_float8x8 $name;\n        simdgroup_load($name, part, 8);\n")
 }
 
 priv fn write_products(mut w: Writer, tile: Tile) {
