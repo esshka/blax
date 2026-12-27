@@ -8,7 +8,8 @@ Package {
         symbols: [
             "MTLCreateSystemDefaultDevice",
             "CFStringCreateWithCString",
-            "memcpy",
+            "vDSP_vdpsp",
+            "vDSP_vspdp",
             "objc_release",
             "objc_autoreleasePoolPush",
             "objc_autoreleasePoolPop",
@@ -29,8 +30,9 @@ Package {
             "newLibraryWithSource:options:error:",
             "setBuffer:offset:atIndex:",
             "setComputePipelineState:",
+            "threadExecutionWidth",
             "waitUntilCompleted",
         ]
-        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics"] }
+        macos: Link { frameworks: ["Foundation", "Metal", "CoreGraphics", "Accelerate"] }
     }
 }

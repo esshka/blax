@@ -11,13 +11,23 @@ pub struct Shader {
 
 pub struct Kernel {
     pub name: str
-    /// The number of threads, and of elements in its buffer. It has no source when this is 0.
+    /// The number of elements in its buffer. It has no source when this is 0.
     pub size: u64
+    pub grid: Grid
     /// The buffer for argument 1, 2, and so on. Argument 0 is its own buffer.
     // ponytail: Metal allows 31 arguments and refuses more with an error, split the kernel if a graph gets there
     pub reads: Vec<u64>
 }
 
+@derive(Copy, Eq, Show)
+pub enum Grid {
+    /// One thread for each element.
+    Elements
+    /// `count` groups of exactly one SIMD group with 32 threads.
+    Tiles { count: u64 }
+}
+
+/// Each output has a buffer of its own, which is never the buffer of an input.
 pub struct Output {
     pub buffer: u64
     pub shape: Vec<u64>
@@ -66,12 +76,23 @@ pub fn Graph.to_msl(graph: Graph) -> Shader fails { Error } {
     for id in 0..f.nodes.len() {
         if !roots[id] { continue }
         let buffer = match f.nodes[id].op {
-            .Sum { .. } | .MatMul => write_reduction(mut m, f, id),
+            .Sum { .. } => write_reduction(mut m, f, id),
+            .MatMul => {
+                let p = product_of(f, f.nodes[id])
+                if fits_tiles(p) { write_tiles(mut m, f, id, p) } else { write_reduction(mut m, f, id) }
+            },
             _ => write_map(mut m, f, id),
         }
         m.places[id] = .Some(buffer)
     }
-    let outputs = [Output { buffer: m.places[v.id] ?? 0, shape: f.nodes[v.id].shape.clone() } for v in f.outputs]
+    let outputs: Vec<Output> = []
+    for v in f.outputs {
+        let buffer = m.places[v.id] ?? 0
+        if buffer < f.inputs.len() || outputs.any({ o => o.buffer == buffer }) {
+            buffer = write_copy(mut m, f, buffer, count(f.nodes[v.id].shape))
+        }
+        outputs.push(Output { buffer, shape: f.nodes[v.id].shape.clone() })
+    }
     Shader { source: m.source.clone(), inputs: f.input_shapes(), kernels: m.kernels.clone(), outputs }
 }
 
@@ -82,9 +103,14 @@ priv fn find_roots(f: Graph) -> Vec<bool> {
     for id in 0..f.nodes.len() {
         let node = f.nodes[id]
         if node.op is .Sum { .. } | .MatMul { roots[id] = true }
-        // `MatMul` reads each element many times. A changed index makes a second copy of all code before it,
-        // so a chain of such changes would double the code at each step.
-        if node.op is .MatMul | .Transpose { .. } | .Reshape { .. } {
+        if node.op is .MatMul {
+            let p = product_of(f, node)
+            roots[p.left.base.id] = true
+            roots[p.right.base.id] = true
+        }
+        // A changed index makes a second copy of all code before it, so a chain of such changes would double
+        // the code at each step.
+        if node.op is .Transpose { .. } | .Reshape { .. } {
             for a in node.args {
                 let base = a
                 while f.nodes[base.id].op is .Broadcast { .. } | .Transpose { .. } | .Reshape { .. } { base = f.nodes[base.id].args[0] }
@@ -117,16 +143,20 @@ priv fn new_writer(move flat: str, shape: Vec<u64>) -> Writer {
 }
 
 /// Returns the buffer of the new kernel.
-priv fn add_kernel(mut m: Module, inputs: u64, w: Writer, size: u64) -> u64 {
+priv fn add_kernel(mut m: Module, inputs: u64, w: Writer, size: u64, grid: Grid) -> u64 {
     let name = "k${m.kernels.len()}"
     if size > 0 {
         m.source.push("\nkernel void $name(device float* out [[buffer(0)]], ")
         for k in 0..w.reads.len() {
             m.source.push("device const float* b${w.reads[k]} [[buffer(${k + 1})]], ")
         }
-        m.source.push("uint i [[thread_position_in_grid]]) {\n${w.body}}\n")
+        let position = match grid {
+            .Elements => "uint i [[thread_position_in_grid]]",
+            .Tiles { .. } => "uint tile [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]",
+        }
+        m.source.push("$position) {\n${w.body}}\n")
     }
-    m.kernels.push(Kernel { name, size, reads: w.reads.clone() })
+    m.kernels.push(Kernel { name, size, grid, reads: w.reads.clone() })
     inputs + m.kernels.len() - 1
 }
 
@@ -140,10 +170,17 @@ priv fn write_map(mut m: Module, f: Graph, id: u64) -> u64 {
         let result = element(mut w, m, f, Var { id }, at)
         w.body.push("    out[i] = $result;\n")
     }
-    add_kernel(mut m, f.inputs.len(), w, count(shape))
+    add_kernel(mut m, f.inputs.len(), w, count(shape), .Elements)
 }
 
-/// `Sum` and `MatMul`: each kernel adds chunks, until one number for each element is left.
+priv fn write_copy(mut m: Module, f: Graph, buffer: u64, size: u64) -> u64 {
+    let w = new_writer("i", [size])
+    let value = read(mut w, buffer, "i")
+    w.body.push("    out[i] = $value;\n")
+    add_kernel(mut m, f.inputs.len(), w, size, .Elements)
+}
+
+/// `Sum`, and a `MatMul` too narrow for tiles: each kernel adds chunks, until one number for each element is left.
 priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
     let node = f.nodes[id]
     let from = f.nodes[node.args[0].id].shape
@@ -172,7 +209,7 @@ priv fn write_reduction(mut m: Module, f: Graph, id: u64) -> u64 {
             }
             w.body.push("    out[i] = sum;\n")
         }
-        let buffer = add_kernel(mut m, f.inputs.len(), w, count(node.shape) * chunks)
+        let buffer = add_kernel(mut m, f.inputs.len(), w, count(node.shape) * chunks, .Elements)
         if chunks == 1 { return buffer }
         partial = .Some(buffer)
         items = chunks
@@ -275,8 +312,13 @@ priv fn line(mut w: Writer, code: str) -> str {
 }
 
 priv fn read(mut w: Writer, buffer: u64, index: str) -> str {
-    if !w.reads.contains(buffer) { w.reads.push(buffer) }
+    bind(mut w, buffer)
     line(mut w, "b$buffer[$index]")
+}
+
+/// Makes `buffer` an argument of the kernel.
+priv fn bind(mut w: Writer, buffer: u64) {
+    if !w.reads.contains(buffer) { w.reads.push(buffer) }
 }
 
 /// Writes the index on each axis of `shape` for the row-major offset `flat`.

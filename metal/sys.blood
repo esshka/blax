@@ -13,8 +13,9 @@ priv linear struct Owned { obj: Obj }
 pub extern service Sys {
     priv fn device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
     priv fn string(alloc: Option<Obj>, text: std.ffi.CStr, encoding: u32) -> Option<Obj> = "CFStringCreateWithCString";
-    priv fn copy_in(to: Obj, @ptr from: [f32], bytes: std.ffi.CSize) -> Option<Obj> = "memcpy";
-    priv fn copy_out(@ptr mut to: [f32], from: Obj, bytes: std.ffi.CSize) -> Option<Obj> = "memcpy";
+    /// Copies `f64` numbers to `f32`. `widen` does the opposite.
+    priv fn narrow(@ptr from: [f64], from_step: i64, to: Obj, to_step: i64, items: u64) = "vDSP_vdpsp";
+    priv fn widen(from: Obj, from_step: i64, @ptr mut to: [f64], to_step: i64, items: u64) = "vDSP_vspdp";
     priv fn release(o: Obj) = "objc_release";
     priv fn pool_push() -> Option<Obj> = "objc_autoreleasePoolPush";
     priv fn pool_pop(pool: Option<Obj>) = "objc_autoreleasePoolPop";
@@ -25,6 +26,7 @@ pub extern service Sys {
     @objc("newBufferWithLength:options:") priv fn new_buffer(device: Obj, bytes: u64, options: u64) -> Option<Obj>;
     @objc("contents") priv fn contents(buffer: Obj) -> Option<Obj>;
     @objc("maxTotalThreadsPerThreadgroup") priv fn max_group(pipeline: Obj) -> u64;
+    @objc("threadExecutionWidth") priv fn simd_width(pipeline: Obj) -> u64;
     @objc("commandBuffer") priv fn commands(queue: Obj) -> Option<Obj>;
     @objc("computeCommandEncoder") priv fn encoder(commands: Obj) -> Option<Obj>;
     @objc("setComputePipelineState:") priv fn set_pipeline(encoder: Obj, pipeline: Obj);
@@ -46,6 +48,8 @@ pub enum Error {
     /// Metal could not make a buffer or another object, usually because memory is full.
     NoResource { what: str }
     Run { message: str }
+    /// A `Loop` has no such output before the first step.
+    NotRun
 }
 
 priv fn own(o: Option<Obj>, move what: str) -> Owned fails { Error } {

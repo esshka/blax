@@ -1,0 +1,88 @@
+namespace blax.metal
+
+@derive(Copy, Eq, Show, std.Draw)
+priv enum Layout { Plain, Turned, Shared, Folded, Tiled, Spread }
+
+@derive(Copy, Show)
+priv struct Case { batch: u64, rows: u64, inner: u64, cols: u64, left: Layout, right: Layout }
+
+priv fn draw_case(mut t: std.Tape) -> Case {
+    Case {
+        batch: t.uint_span(1, 3),
+        rows: t.uint_span(1, 70),
+        inner: t.uint_span(1, 40),
+        cols: t.uint_span(1, 70),
+        left: t.draw<Layout>(),
+        right: t.draw<Layout>(),
+    }
+}
+
+/// An operand with the shape [batch, rows, cols] that lies in memory as `layout` says.
+priv fn operand(mut g: blax.Builder, layout: Layout, batch: u64, rows: u64, cols: u64) -> blax.Var {
+    match layout {
+        .Plain => g.input([batch, rows, cols]),
+        .Turned => g.transpose(g.input([cols, batch, rows]), [1, 2, 0]),
+        .Shared => g.broadcast(g.input([rows, cols]), [batch, rows, cols]),
+        .Folded => g.reshape(g.transpose(g.input([rows * cols, batch]), [1, 0]), [batch, rows, cols]),
+        // No two neighbours in the matrix are neighbours in memory.
+        .Spread => g.transpose(g.input([rows, cols, batch]), [2, 0, 1]),
+        .Tiled => g.broadcast(g.input([batch, 1, cols]), [batch, rows, cols]),
+    }
+}
+
+/// Small integers, so that `f32` and `f64` results are equal.
+priv fn integers(shape: Vec<u64>, seed: u64) -> blax.Tensor fails { blax.Error } {
+    blax.Tensor.new(shape.clone(), [((i * 7919 + seed) % 13).to_f64() - 6.0 for i in 0..size_of(shape)])?
+}
+
+priv fn product(c: Case) -> blax.Graph fails { blax.Error } {
+    blax.trace { mut g =>
+        let x = operand(mut g, c.left, c.batch, c.rows, c.inner)
+        let y = operand(mut g, c.right, c.batch, c.inner, c.cols)
+        [g.matmul(x, y)]
+    }?
+}
+
+priv fn inputs_of(f: blax.Graph) -> Vec<blax.Tensor> fails { blax.Error } {
+    let shapes = f.input_shapes()
+    [integers(shapes[0], 1)?, integers(shapes[1], 5)?]
+}
+
+priv fn gpu_product(c: Case) -> Vec<blax.Tensor> needs { Sys } fails { blax.Error, Error } {
+    let f = product(c)?
+    on_gpu(f, inputs_of(f)?)?
+}
+
+priv fn cpu_product(c: Case) -> Vec<blax.Tensor> fails { blax.Error } {
+    let f = product(c)?
+    f.eval(inputs_of(f)?)?
+}
+
+test "the tiled matmul equals the plain loops for all sizes and layouts" {
+    provide { Sys } {
+        verify.compare(
+            verify.TrialOptions { seed: 5, trials: 150 },
+            { mut t => draw_case(mut t) },
+            // Different values for a failure, so that two failures are not equal.
+            { c => gpu_product(c) ?? [] },
+            { c => cpu_product(c) ?? [blax.Tensor.scalar(0.0)] },
+        )
+    }
+}
+
+test "the tiles for large results equal the plain loops too" {
+    provide { Sys } {
+        // The first result has more than 2^20 numbers, and the second more than 2^21.
+        let wide = Case { batch: 1, rows: 1027, inner: 21, cols: 1030, left: .Plain, right: .Turned }
+        let tall = Case { batch: 1, rows: 1501, inner: 21, cols: 1405, left: .Turned, right: .Plain }
+        assert (gpu_product(wide)? == cpu_product(wide)?)
+        assert (gpu_product(tall)? == cpu_product(tall)?)
+    }
+}
+
+test "vmap over vectors becomes one product without a copy of the matrix" {
+    let one = blax.trace { mut g => [g.matmul(g.input([64]), g.input([64, 32]))] }?
+    let s = one.vmap(256, [0])?.to_msl()?
+    assert [k.grid for k in s.kernels][0] == .Tiles { count: 8 }
+    assert s.kernels[0].reads == [0, 1]
+}

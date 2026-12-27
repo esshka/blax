@@ -1,0 +1,96 @@
+namespace blax.metal
+
+test "an input can become a different input: Fibonacci" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let a = g.input([])
+            let b = g.input([])
+            [b, g.add(a, b)]
+        }?
+        let l = Loop.open(f, [blax.Tensor.scalar(0.0), blax.Tensor.scalar(1.0)], 2)?
+        defer Loop.close(move l)
+        assert l.read(1)? == blax.Tensor.scalar(1.0)
+        l.run(10)?
+        assert l.read(0)? == blax.Tensor.scalar(55.0)
+        assert l.read(1)? == blax.Tensor.scalar(89.0)
+        l.run(1)?
+        assert l.read(0)? == blax.Tensor.scalar(89.0)
+    }
+}
+
+test "two inputs can trade places" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let a = g.input([])
+            let b = g.input([])
+            [b, a]
+        }?
+        let l = Loop.open(f, [blax.Tensor.scalar(1.0), blax.Tensor.scalar(2.0)], 2)?
+        defer Loop.close(move l)
+        l.run(3)?
+        assert l.read(0)? == blax.Tensor.scalar(2.0)
+        assert l.read(1)? == blax.Tensor.scalar(1.0)
+    }
+}
+
+test "one value can become two inputs" {
+    provide { Sys } {
+        let f = blax.trace { mut g =>
+            let sum = g.add(g.input([2]), g.input([2]))
+            [sum, sum]
+        }?
+        let one = blax.Tensor.new([2], [1.0, 3.0])?
+        let l = Loop.open(f, [one.clone(), one.clone()], 2)?
+        defer Loop.close(move l)
+        l.run(5)?
+        assert l.read(0)? == blax.Tensor.new([2], [32.0, 96.0])?
+        assert l.read(1)? == blax.Tensor.new([2], [32.0, 96.0])?
+    }
+}
+
+priv fn counter() -> blax.Graph fails { blax.Error } {
+    blax.trace { mut g =>
+        let total = g.input([])
+        let step = g.input([])
+        [g.add(total, step), g.neg(total)]
+    }?
+}
+
+test "write replaces an input between steps" {
+    provide { Sys } {
+        let l = Loop.open(counter()?, [blax.Tensor.scalar(0.0), blax.Tensor.scalar(1.0)], 1)?
+        defer Loop.close(move l)
+        let early: Option<blax.Tensor> = try l.read(1)
+        assert early.is_none()
+        l.run(3)?
+        l.write(1, blax.Tensor.scalar(10.0))?
+        l.run(2)?
+        assert l.read(0)? == blax.Tensor.scalar(23.0)
+        assert l.read(1)? == blax.Tensor.scalar(-13.0)
+        let wrong_shape: Option<()> = try l.write(1, blax.Tensor.new([1], [1.0])?)
+        let wrong_index: Option<()> = try l.write(2, blax.Tensor.scalar(1.0))
+        assert wrong_shape.is_none() && wrong_index.is_none()
+    }
+}
+
+priv fn opens(f: blax.Graph, inputs: Vec<blax.Tensor>, carry: u64) -> bool needs { Sys } fails { blax.Error, Error } {
+    try {
+        let l = Loop.open(f, inputs, carry)?
+        Loop.close(move l)
+        true
+    } catch {
+        blax.Error.InputCount { .. } => false,
+        blax.Error.InputShape { .. } => false,
+        _ => ?,
+    }
+}
+
+test "open refuses an output that does not fit its input" {
+    provide { Sys } {
+        let f = blax.trace { mut g => [g.sum(g.input([2]))] }?
+        let x: Vec<blax.Tensor> = [blax.Tensor.new([2], [1.0, 2.0])?]
+        assert opens(f, x, 0)?
+        assert !opens(f, x, 1)?
+        assert !opens(f, x, 2)?
+    }
+}

@@ -47,7 +47,11 @@ priv fn build_all(device: Obj, shader: blax.Shader) -> Vec<Obj> needs { Sys } fa
     for kernel in shader.kernels {
         // An empty kernel has no source.
         if kernel.size == 0 { continue }
-        pipelines.push(build(device, library.obj, kernel.name)?)
+        let pipeline = build(device, library.obj, kernel.name)?
+        pipelines.push(pipeline)
+        if kernel.grid is .Tiles { .. } && Sys.simd_width(pipeline) != 32 {
+            fail Error.NoResource { what: "SIMD group of 32 threads" }
+        }
     }
     pipelines
 }
@@ -64,53 +68,73 @@ priv fn build(device: Obj, library: Obj, name: str) -> Obj needs { Sys } fails {
     pipeline
 }
 
-// ponytail: copies all data in and out on each run, keep the buffers on the GPU when a training loop needs it
+/// Copies all data in and out. To use the results again on the GPU, take a `Loop`.
 pub fn Program.run(p: Program, inputs: Vec<blax.Tensor>) -> Vec<blax.Tensor> needs { Sys } fails { blax.Error, Error } {
-    blax.check_inputs(p.shader.inputs, inputs)?
-    let pool = Sys.pool_push()
-    defer Sys.pool_pop(pool)
-    let buffers: Vec<Obj> = []
+    let buffers = load(p, inputs)?
     defer release_all(buffers)
-    for t in inputs {
-        let buffer = new_buffer(p.device.obj, t.data().len())?
-        buffers.push(buffer)
-        let values: Vec<f32> = [x.to_f32() for x in t.data()]
-        let _ = Sys.copy_in(address(buffer)?, values, std.ffi.CSize.from_u64(values.len() * 4))
-    }
-    let .Some(commands) = Sys.commands(p.queue.obj) else { fail Error.NoResource { what: "command buffer" } }
-    let .Some(encoder) = Sys.encoder(commands) else { fail Error.NoResource { what: "encoder" } }
-    let failed = try encode(p, encoder, mut buffers)
-    // Metal traps when an encoder goes away before its end.
-    Sys.end(encoder)
-    failed?
-    Sys.commit(commands)
-    Sys.wait(commands)
-    if Sys.error_of(commands) is .Some(e) { fail Error.Run { message: message_of(.Some(e)) } }
+    submit(p, mut buffers, 1, 0)?
     let outputs: Vec<blax.Tensor> = []
-    for output in p.shader.outputs {
-        let size = size_of(output.shape)
-        let values: Vec<f32> = Vec.filled(size, 0.0)
-        let from = address(buffers[output.buffer])?
-        let _ = Sys.copy_out(mut values, from, std.ffi.CSize.from_u64(size * 4))
-        outputs.push(blax.Tensor.new(output.shape.clone(), [x.to_f64() for x in values])?)
-    }
+    for output in p.shader.outputs { outputs.push(read(buffers[output.buffer], output.shape)?) }
     outputs
 }
 
-/// Adds one output buffer for each kernel after the input buffers.
-priv fn encode(p: Program, encoder: Obj, mut buffers: Vec<Obj>) needs { Sys } fails { Error } {
+/// Makes all buffers of the shader and fills the inputs.
+priv fn load(p: Program, inputs: Vec<blax.Tensor>) -> Vec<Obj> needs { Sys } fails { blax.Error, Error } {
+    blax.check_inputs(p.shader.inputs, inputs)?
+    let buffers: Vec<Obj> = []
+    errdefer release_all(buffers)
+    for t in inputs {
+        buffers.push(new_buffer(p.device.obj, t.data().len())?)
+        write(buffers[buffers.len() - 1], t)?
+    }
+    for kernel in p.shader.kernels { buffers.push(new_buffer(p.device.obj, kernel.size)?) }
+    buffers
+}
+
+/// Runs the kernels `times` times in one command, and waits for the end.
+/// After each time, output `i` and input `i` trade buffers, for `i` below `carry`.
+priv fn submit(p: Program, mut buffers: Vec<Obj>, times: u64, carry: u64) needs { Sys } fails { Error } {
+    let pool = Sys.pool_push()
+    defer Sys.pool_pop(pool)
+    let .Some(commands) = Sys.commands(p.queue.obj) else { fail Error.NoResource { what: "command buffer" } }
+    let .Some(encoder) = Sys.encoder(commands) else { fail Error.NoResource { what: "encoder" } }
+    for _ in 0..times {
+        encode(p, encoder, buffers)
+        for i in 0..carry { buffers.swap(i, p.shader.outputs[i].buffer) }
+    }
+    Sys.end(encoder)
+    Sys.commit(commands)
+    Sys.wait(commands)
+    if Sys.error_of(commands) is .Some(e) { fail Error.Run { message: message_of(.Some(e)) } }
+}
+
+priv fn encode(p: Program, encoder: Obj, buffers: Vec<Obj>) needs { Sys } {
     let next: u64 = 0
-    for kernel in p.shader.kernels {
-        let out = new_buffer(p.device.obj, kernel.size)?
-        buffers.push(out)
+    for k in 0..p.shader.kernels.len() {
+        let kernel = p.shader.kernels[k]
         if kernel.size == 0 { continue }
         let pipeline = p.pipelines[next]
         next += 1
         Sys.set_pipeline(encoder, pipeline)
-        Sys.set_buffer(encoder, out, 0, 0)
+        Sys.set_buffer(encoder, buffers[p.shader.inputs.len() + k], 0, 0)
         for i in 0..kernel.reads.len() { Sys.set_buffer(encoder, buffers[kernel.reads[i]], 0, i + 1) }
-        Sys.dispatch(encoder, Size { width: kernel.size, height: 1, depth: 1 }, Size { width: Sys.max_group(pipeline), height: 1, depth: 1 })
+        let (threads, group): (u64, u64) = match kernel.grid {
+            .Elements => (kernel.size, Sys.max_group(pipeline)),
+            .Tiles { count } => (count * 32, 32),
+        }
+        Sys.dispatch(encoder, Size { width: threads, height: 1, depth: 1 }, Size { width: group, height: 1, depth: 1 })
     }
+}
+
+priv fn write(buffer: Obj, t: blax.Tensor) needs { Sys } fails { Error } {
+    Sys.narrow(t.data(), 1, address(buffer)?, 1, t.data().len())
+}
+
+priv fn read(buffer: Obj, shape: Vec<u64>) -> blax.Tensor needs { Sys } fails { blax.Error, Error } {
+    let size = size_of(shape)
+    let values: Vec<f64> = Vec.filled(size, 0.0)
+    Sys.widen(address(buffer)?, 1, mut values, 1, size)
+    blax.Tensor.new(shape.clone(), values)?
 }
 
 priv fn new_buffer(device: Obj, items: u64) -> Obj needs { Sys } fails { Error } {

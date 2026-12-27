@@ -1,0 +1,65 @@
+namespace blax.metal
+
+/// More steps in one command save waits, but the system stops a command that takes too long.
+const STEPS_PER_COMMAND: u64 = 32
+
+/// A graph that runs many times on data that stays on the GPU. Finish with `close`.
+pub linear struct Loop {
+    priv program: Program
+    priv buffers: Vec<Obj>
+    priv carry: u64
+    priv has_run: bool
+}
+
+/// After each step, output `i` becomes input `i`, for `i` below `carry`. The other inputs stay as they are.
+pub fn Loop.open(f: blax.Graph, inputs: Vec<blax.Tensor>, carry: u64) -> Loop needs { Sys } fails { blax.Error, Error } {
+    let program = compile(f)?
+    errdefer Program.close(move program)
+    check_carry(program.shader, carry)?
+    let buffers = load(program, inputs)?
+    Loop { program, buffers, carry, has_run: false }
+}
+
+priv fn check_carry(shader: blax.Shader, carry: u64) fails { blax.Error } {
+    let most = std.num.min(shader.inputs.len(), shader.outputs.len())
+    if carry > most { fail blax.Error.InputCount { expected: most, actual: carry } }
+    for index in 0..carry {
+        let expected = shader.inputs[index].clone()
+        let actual = shader.outputs[index].shape.clone()
+        if expected != actual { fail blax.Error.InputShape { index, expected, actual } }
+    }
+}
+
+pub fn Loop.run(mut l: Loop, steps: u64) needs { Sys } fails { Error } {
+    let left = steps
+    while left > 0 {
+        let times = std.num.min(left, STEPS_PER_COMMAND)
+        submit(l.program, mut l.buffers, times, l.carry)?
+        l.has_run = true
+        left -= times
+    }
+}
+
+/// Replaces input `index`, for example with the next batch of examples.
+pub fn Loop.write(mut l: Loop, index: u64, value: blax.Tensor) needs { Sys } fails { blax.Error, Error } {
+    let shapes = l.program.shader.inputs
+    if index >= shapes.len() { fail blax.Error.NoInput { index, inputs: shapes.len() } }
+    if !value.shape().eq(shapes[index]) {
+        fail blax.Error.InputShape { index, expected: shapes[index].clone(), actual: value.shape().to_vec() }
+    }
+    write(l.buffers[index], value)?
+}
+
+/// Copies output `index` of the last step from the GPU.
+pub fn Loop.read(l: Loop, index: u64) -> blax.Tensor needs { Sys } fails { blax.Error, Error } {
+    let output = l.program.shader.outputs[index]
+    if index < l.carry { return read(l.buffers[index], output.shape)? }
+    if !l.has_run { fail Error.NotRun }
+    read(l.buffers[output.buffer], output.shape)?
+}
+
+pub fn Loop.close(move l: Loop) needs { Sys } {
+    let Loop { program, buffers, .. } = l
+    release_all(buffers)
+    Program.close(move program)
+}
